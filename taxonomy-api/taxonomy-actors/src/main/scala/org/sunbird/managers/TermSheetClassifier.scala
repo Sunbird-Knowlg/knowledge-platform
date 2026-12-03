@@ -28,7 +28,8 @@ object TermSheetClassifier {
 
   private[managers] case class RowOutcome(index: Int, rowType: String, category: String, code: String, status: String,
                                            errCode: Option[String] = None, errMsg: Option[String] = None,
-                                           warnings: List[RowIssue] = Nil)
+                                           warnings: List[RowIssue] = Nil,
+                                           codeSource: Option[String] = None)
 
   private[managers] case class ClassificationResult(valid: Boolean, summary: Map[String, Int],
                                                       planCreates: List[PlanCreate], planUpdates: List[PlanUpdate], planRetires: List[PlanRetire],
@@ -45,16 +46,22 @@ object TermSheetClassifier {
   private[managers] def normKey(category: String, code: String): (String, String) =
     (category.trim.toLowerCase(Locale.ROOT), code.trim.toLowerCase(Locale.ROOT))
 
-  private[managers] def classifyAndValidate(frameworkId: String, rows: List[TermSheetReader.SheetRow],
+  private[managers] def classifyAndValidate(frameworkId: String, uploadedRows: List[TermSheetReader.SheetRow],
                                              activeTerms: List[ActiveTerm], attachedCategories: Set[String],
                                              retiredKeys: Set[(String, String)] = Set.empty,
                                              skippedHeaderRows: List[Int] = Nil): ClassificationResult = {
+    // Blank codes are filled in first, so everything below works on rows that all have a code.
+    val rows: List[TermSheetReader.SheetRow] = TermCodeGenerator.assignCodes(uploadedRows, activeTerms, retiredKeys)
     val attachedLower = attachedCategories.map(_.toLowerCase(Locale.ROOT))
     val activeByKey: Map[(String, String), ActiveTerm] = activeTerms.map(t => normKey(t.category, t.code) -> t).toMap
     val rowsByKey: Map[(String, String), List[TermSheetReader.SheetRow]] = rows.filter(_.code.nonEmpty).groupBy(r => normKey(r.category, r.code))
 
     case class Prelim(row: TermSheetReader.SheetRow, rowType: String, matched: Option[ActiveTerm],
                        errors: List[String], errMsgs: Map[String, String])
+
+    // The UI lists terms by name only, so two terms in one category can't share a name, whatever their codes.
+    val nameCounts: Map[(String, String), Int] = rows.filter(r => TermCodeGenerator.normName(r.name).nonEmpty)
+      .groupBy(r => (r.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(r.name))).map { case (k, rs) => k -> rs.size }
 
     val prelims: List[Prelim] = rows.map { row =>
       val k = normKey(row.category, row.code)
@@ -65,7 +72,13 @@ object TermSheetClassifier {
       val errs = scala.collection.mutable.LinkedHashMap.empty[String, String]
       if (row.category.isEmpty || !attachedLower.contains(row.category.toLowerCase(Locale.ROOT)))
         errs += "ERR_UNKNOWN_CATEGORY" -> s"Category '${row.category}' is not attached to this framework."
-      if (row.code.isEmpty)
+      val nameKey = TermCodeGenerator.normName(row.name)
+      if (nameKey.isEmpty)
+        errs += "ERR_TERM_NAME_REQUIRED" -> "Name is required for Term"
+      else if (nameCounts.getOrElse((row.category.trim.toLowerCase(Locale.ROOT), nameKey), 0) > 1)
+        errs += "ERR_DUPLICATE_NAME" -> s"More than one term in '${row.category}' is named '${row.name}'. Rename one so names are unique."
+      // Normally unreachable: TermCodeGenerator fills every code except where it already recorded a row error.
+      if (row.code.isEmpty && errs.isEmpty && row.rowErrors.isEmpty)
         errs += "ERR_TERM_CODE_REQUIRED" -> "Unique code is required for Term"
       if (isDup)
         errs += "ERR_DUPLICATE_CODE" -> s"Duplicate row for '${row.category}:${row.code}' in sheet."
@@ -87,21 +100,41 @@ object TermSheetClassifier {
     val retireList: List[ActiveTerm] = retireCandidates.keySet.diff(mentionedKeys).toList.map(retireCandidates).sortBy(t => (t.category, t.code))
     val retiredIdSet: Set[String] = retireList.map(_.identifier).toSet
 
+    // Fallback for `category:Name` tokens: clean sheet rows by their sheet name, plus active terms the sheet
+    // neither mentions nor retires. A term the sheet updates is found under its new name, not its stored one.
+    val identifiersByName: Map[(String, String), List[String]] = {
+      val fromSheet = prelims.filter(_.errors.isEmpty).map(p =>
+        (p.row.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(p.row.name)) -> sheetIdentifiers(normKey(p.row.category, p.row.code)))
+      val fromFramework = activeTerms.filterNot(t => retiredIdSet.contains(t.identifier) || mentionedKeys.contains(normKey(t.category, t.code)))
+        .map(t => (t.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(t.name)) -> t.identifier)
+      (fromSheet ++ fromFramework).groupBy(_._1).map { case (k, pairs) => k -> pairs.map(_._2).distinct }
+    }
+
     def resolve(row: TermSheetReader.SheetRow): (List[String], List[String], List[RowIssue]) = {
       val ids = scala.collection.mutable.ListBuffer.empty[String]
       val tokensOk = scala.collection.mutable.ListBuffer.empty[String]
-      val dangling = scala.collection.mutable.ListBuffer.empty[RowIssue]
+      val issues = scala.collection.mutable.ListBuffer.empty[RowIssue]
+      val selfId = sheetIdentifiers.get(normKey(row.category, row.code))
       row.associatedTermsRaw.foreach { token =>
         val parts = token.split(":", 2)
         val k = normKey(parts(0), parts(1))
-        val resolved = sheetIdentifiers.get(k)
+        // A code match always wins, so sheets written with codes resolve exactly as before.
+        val byCode = sheetIdentifiers.get(k)
           .orElse(activeByKey.get(k).filterNot(t => retiredIdSet.contains(t.identifier)).map(_.identifier))
-        resolved match {
-          case Some(id) => ids += id; tokensOk += token
-          case None => dangling += RowIssue("ERR_DANGLING_ASSOCIATION", s"Associated term '$token' not found in sheet or framework.", Some(token))
+        val byName = if (byCode.isDefined) Nil
+          else identifiersByName.getOrElse((parts(0).trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(parts(1))), Nil)
+        (byCode, byName) match {
+          case (Some(id), _) => ids += id; tokensOk += token
+          case (None, List(id)) if selfId.contains(id) =>
+            issues += RowIssue("ERR_SELF_ASSOCIATION", s"Term '${row.category}:${row.name}' cannot associate with itself.", Some(token))
+          case (None, List(id)) => ids += id; tokensOk += token
+          case (None, Nil) =>
+            issues += RowIssue("ERR_DANGLING_ASSOCIATION", s"Associated term '$token' not found by code or name in sheet or framework.", Some(token))
+          case (None, _) =>
+            issues += RowIssue("ERR_AMBIGUOUS_ASSOCIATION", s"Associated term '$token' matches more than one term by name; use its code instead.", Some(token))
         }
       }
-      (ids.toList, tokensOk.toList, dangling.toList)
+      (ids.toList, tokensOk.toList, issues.toList)
     }
 
     val resolvedByIndex: Map[Int, (List[String], List[String], List[RowIssue])] = prelims.map(p => p.row.index -> resolve(p.row)).toMap
@@ -171,7 +204,7 @@ object TermSheetClassifier {
         RowIssue("WARN_POSSIBLE_UNINTENDED_CODE_CHANGE",
           s"'${p.row.category}:${p.row.code}' shares its name with retiring '${retired.category}:${retired.code}' -- verify this isn't an unintended code or category change."))
       RowOutcome(p.row.index, p.rowType, p.row.category, p.row.code, if (errCode.isDefined) "FAILED" else "OK",
-        errCode, errCode.map(c => p.errMsgs.getOrElse(c, "")), rowWarnings(p, ids) ++ unintended.toList)
+        errCode, errCode.map(c => p.errMsgs.getOrElse(c, "")), rowWarnings(p, ids) ++ unintended.toList, p.row.codeSource)
     }
 
     val tokensByIndex: Map[Int, List[String]] = finalized.map { case (p, _, tokens) => p.row.index -> tokens }.toMap
@@ -203,7 +236,9 @@ object TermSheetClassifier {
       "toUpdateDraft" -> updates.count(t => t._1.status == "Draft" || t._1.status == "Review"),
       "toRetire" -> retireList.size,
       "errors" -> errorCount,
-      "warnings" -> warningCount
+      "warnings" -> warningCount,
+      "codesGenerated" -> rowOutcomes.count(r => r.errCode.isEmpty && r.codeSource.contains(TermCodeGenerator.GENERATED)),
+      "matchedByName" -> rowOutcomes.count(r => r.errCode.isEmpty && r.codeSource.contains(TermCodeGenerator.MATCHED_BY_NAME))
     )
 
     ClassificationResult(errorCount == 0, summary, planCreates, planUpdates, planRetires, rowOutcomes,
@@ -239,6 +274,7 @@ object TermSheetClassifier {
     r.errCode.foreach(c => m.put("errCode", c))
     r.errMsg.foreach(msg => m.put("errMsg", msg))
     if (r.warnings.nonEmpty) m.put("warnings", toJavaWarningList(r.warnings))
+    r.codeSource.foreach(src => m.put("codeSource", src))
     termStatus.foreach(s => m.put("termStatus", s))
     m
   }
@@ -260,7 +296,8 @@ object TermSheetClassifier {
       else ResponseHandler.ERROR(ResponseCode.CLIENT_ERROR, "ERR_VALIDATION_FAILED", "One or more rows failed validation")
     response.put("valid", java.lang.Boolean.valueOf(result.valid))
       .put("summary", toJavaSummary(result.summary))
-      .put("rows", result.rows.filter(r => r.errCode.isDefined || r.warnings.nonEmpty).map(r => toJavaRow(r)).asJava)
+      // Rows whose code was filled in are returned too, so the admin sees each code before committing.
+      .put("rows", result.rows.filter(r => r.errCode.isDefined || r.warnings.nonEmpty || r.codeSource.isDefined).map(r => toJavaRow(r)).asJava)
     withFileWarnings(response, result)
   }
 
@@ -292,7 +329,7 @@ object TermSheetClassifier {
   }
 
   private[managers] def buildCommitSuccessResponse(result: ClassificationResult): Response = {
-    val rows = result.rows.filter(_.warnings.nonEmpty).map { r =>
+    val rows = result.rows.filter(r => r.warnings.nonEmpty || r.codeSource.isDefined).map { r =>
       val successRow = r.copy(status = "SUCCESS")
       if (r.rowType == "create") toJavaRow(successRow, Some("Live")) else toJavaRow(successRow)
     }
@@ -300,6 +337,8 @@ object TermSheetClassifier {
     summary.put("created", result.creates.size.asInstanceOf[Integer])
     summary.put("updated", result.updates.size.asInstanceOf[Integer])
     summary.put("retired", result.retireIdentifiers.size.asInstanceOf[Integer])
+    summary.put("codesGenerated", result.summary.getOrElse("codesGenerated", 0).asInstanceOf[Integer])
+    summary.put("matchedByName", result.summary.getOrElse("matchedByName", 0).asInstanceOf[Integer])
     val response = ResponseHandler.OK.put("committed", java.lang.Boolean.TRUE).put("summary", summary).put("rows", rows.asJava)
     withFileWarnings(response, result)
   }

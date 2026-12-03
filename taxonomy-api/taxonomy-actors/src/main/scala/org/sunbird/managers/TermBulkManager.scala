@@ -354,6 +354,6 @@ object TermBulkManager {
     val tempDir = new File(Platform.getString("competencyframework.upload.temp_location", "/tmp/competencyframework"))
     tempDir.mkdirs()
     val file = new File(tempDir, s"$frameworkId-${java.util.UUID.randomUUID()}.csv")
-    CsvUtil.writeCsv(file, TermSheetReader.REQUIRED_HEADERS, rows)
+    CsvUtil.writeCsv(file, TermSheetReader.HEADERS, rows)
   }
 }
