@@ -283,14 +283,19 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
       firstUpload :+ sheetRow(2, "skill", "Wound Care", "", assoc = List("competency:Patient Safety")), active, Set("competency", "skill"))
     second.valid shouldBe true
     second.creates.map(_._1.code) shouldBe List("wound_care")
-    second.updates.map(_._1.code).sorted shouldBe List("hand_hygiene", "patient_safety")
+    // Matched by name and nothing about them changed, so they are neither written nor counted as updates.
+    second.updates shouldBe empty
+    second.summary("toUpdate") shouldBe 0
+    second.summary("unchanged") shouldBe 2
     second.retireIdentifiers shouldBe empty
   }
 
   it should "update by name when a downloaded row's code was cleared but its name left as is" in {
     val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "Infection Control"))
     val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Infection Control", "")), active, Set("competency"))
-    result.updates.map(_._1.code) shouldBe List("cm1")
+    result.rows.head.code shouldBe "cm1"
+    result.rows.head.rowType shouldBe "unchanged"
+    result.creates shouldBe empty
     result.retireIdentifiers shouldBe empty
   }
 
@@ -380,6 +385,35 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     val b = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("skill"), Set("skill" -> "wound_care"))
     a.creates.map(_._1.code) shouldBe List("hand_hygiene_2", "wound_care_2")
     b.creates.map(_._1.code) shouldBe a.creates.map(_._1.code)
+  }
+
+  it should "count a matched row as unchanged, not an update, when its name, description and links are all the same" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "CM1", description = "d"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "CM1", "cm1", description = "d")), active, Set("competency"))
+    result.valid shouldBe true
+    result.updates shouldBe empty
+    result.summary("toUpdate") shouldBe 0
+    result.summary("unchanged") shouldBe 1
+    result.rows.head.rowType shouldBe "unchanged"
+  }
+
+  it should "count a matched row as an update when only its links change" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "CM1"), activeTerm("fw1_competency_cm2", "competency", "cm2", "CM2"))
+    val rows = List(sheetRow(0, "competency", "CM1", "cm1", assoc = List("competency:cm2")), sheetRow(1, "competency", "CM2", "cm2"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
+    result.updates.map(_._1.code) shouldBe List("cm1")
+    result.summary("toUpdate") shouldBe 1
+    result.summary("unchanged") shouldBe 1
+  }
+
+  "TermSheetClassifier.buildValidateResponse" should "list every row that adds or changes something, with its name, and leave clean unchanged rows out" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "Same"), activeTerm("fw1_competency_cm2", "competency", "cm2", "Old"))
+    val rows = List(sheetRow(0, "competency", "Same", "cm1"), sheetRow(1, "competency", "Renamed", "cm2"),
+      sheetRow(2, "competency", "Patient Safety", "", assoc = List("competency:cm1")))
+    val response = TermSheetClassifier.buildValidateResponse(TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency")))
+    val out = response.getResult.get("rows").asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala
+    out.map(r => r.get("name") -> r.get("rowType")).toSet shouldBe Set("Renamed" -> "update", "Patient Safety" -> "create")
+    response.getResult.get("summary").asInstanceOf[util.Map[String, AnyRef]].get("unchanged") shouldBe 1
   }
 
   it should "flag ERR_DUPLICATE_CODE on the second occurrence of an in-sheet (category,code) duplicate, leaving the first clean" in {
@@ -602,8 +636,8 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     rows.get(1).get("termStatus") shouldBe "Live"
   }
 
-  it should "drop a clean row with no error and no warning entirely" in {
-    val cleanRow = TermSheetClassifier.RowOutcome(0, "update", "competency", "cm1", "OK")
+  it should "drop a clean unchanged row with no error and no warning entirely" in {
+    val cleanRow = TermSheetClassifier.RowOutcome(0, "unchanged", "competency", "cm1", "OK")
     val result = TermSheetClassifier.ClassificationResult(valid = true, Map("errors" -> 0, "warnings" -> 0), Nil, Nil, Nil,
       List(cleanRow), Nil, Nil, Nil)
     val response = TermSheetClassifier.buildCommitSuccessResponse(result)
@@ -919,10 +953,10 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     summary.get("updated") shouldBe 1
     summary.get("retired") shouldBe 1
     val rows = response.getResult.get("rows").asInstanceOf[util.List[util.Map[String, AnyRef]]]
-    // cm3 is a clean create with no associations that no other row references, so it carries the
-    // documented WARN_ORPHAN_TERM; buildCommitSuccessResponse only surfaces rows that have warnings.
-    rows.size shouldBe 1
-    rows.get(0).get("code") shouldBe "cm3"
+    // Both rows change something (cm1 is renamed, cm3 is new), so both are listed; cm3 also carries WARN_ORPHAN_TERM.
+    rows.size shouldBe 2
+    rows.asScala.map(_.get("code")).toSet shouldBe Set("cm1", "cm3")
+    rows.asScala.find(_.get("code") == "cm3").get.get("warnings") should not be null
     // Phase ordering: every "create" precedes every "associate" (2 -- one for the fresh cm3, one
     // for cm1's own metadata/association patch), which precede the single "retire" bulkUpdate.
     order.count(_ == "create") shouldBe 1

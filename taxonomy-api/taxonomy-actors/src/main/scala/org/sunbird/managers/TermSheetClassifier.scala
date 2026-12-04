@@ -29,7 +29,8 @@ object TermSheetClassifier {
   private[managers] case class RowOutcome(index: Int, rowType: String, category: String, code: String, status: String,
                                            errCode: Option[String] = None, errMsg: Option[String] = None,
                                            warnings: List[RowIssue] = Nil,
-                                           codeSource: Option[String] = None)
+                                           codeSource: Option[String] = None,
+                                           name: String = "")
 
   private[managers] case class ClassificationResult(valid: Boolean, summary: Map[String, Int],
                                                       planCreates: List[PlanCreate], planUpdates: List[PlanUpdate], planRetires: List[PlanRetire],
@@ -149,17 +150,23 @@ object TermSheetClassifier {
     val creates: List[(TermSheetReader.SheetRow, List[String])] = finalized.collect {
       case (p, ids, _) if p.rowType == "create" && p.errors.isEmpty => (p.row, ids)
     }
-    val updates: List[(ActiveTerm, TermSheetReader.SheetRow, List[String])] = finalized.collect {
+    // Every clean row that matched an existing term. The edge maths below needs all of them; only the ones
+    // that actually change something are written, counted or listed as updates.
+    val matchedRows: List[(ActiveTerm, TermSheetReader.SheetRow, List[String])] = finalized.collect {
       case (p, ids, _) if p.rowType == "update" && p.errors.isEmpty => (p.matched.get, p.row, ids)
     }
+    def changes(term: ActiveTerm, row: TermSheetReader.SheetRow, ids: List[String]): Boolean =
+      row.name != term.name || row.description != term.description || ids.toSet != term.associations.toSet
+    val updates: List[(ActiveTerm, TermSheetReader.SheetRow, List[String])] = matchedRows.filter { case (t, r, ids) => changes(t, r, ids) }
+    val unchangedIndices: Set[Int] = matchedRows.filterNot { case (t, r, ids) => changes(t, r, ids) }.map(_._2.index).toSet
 
-    val updatedIdentifiers: Set[String] = updates.map(_._1.identifier).toSet
+    val updatedIdentifiers: Set[String] = matchedRows.map(_._1.identifier).toSet
     val preEdges: Map[String, List[String]] = activeTerms.map(t => t.identifier -> t.associations).toMap
     val untouchedSurvivorEdges: Map[String, List[String]] =
       preEdges.filter { case (id, _) => !retiredIdSet.contains(id) && !updatedIdentifiers.contains(id) }
     val postEdges: Map[String, List[String]] =
       untouchedSurvivorEdges ++
-        updates.map { case (term, _, ids) => term.identifier -> ids } ++
+        matchedRows.map { case (term, _, ids) => term.identifier -> ids } ++
         creates.map { case (row, ids) => sheetIdentifiers(normKey(row.category, row.code)) -> ids }
     def invertEdges(edges: Map[String, List[String]]): Map[String, Set[String]] =
       edges.toList.flatMap { case (src, targets) => targets.map(_ -> src) }
@@ -168,7 +175,7 @@ object TermSheetClassifier {
     val postIncoming: Map[String, Set[String]] = invertEdges(postEdges)
     def incomingCount(inverted: Map[String, Set[String]], target: String): Int = inverted.getOrElse(target, Set.empty).size
     val droppedToZero: Set[String] = postEdges.keySet.filter(id => incomingCount(preIncoming, id) > 0 && incomingCount(postIncoming, id) == 0)
-    val updatedRowByIdentifier: Map[String, TermSheetReader.SheetRow] = updates.map { case (term, row, _) => term.identifier -> row }.toMap
+    val updatedRowByIdentifier: Map[String, TermSheetReader.SheetRow] = matchedRows.map { case (term, row, _) => term.identifier -> row }.toMap
     val createRowByIdentifier: Map[String, TermSheetReader.SheetRow] = creates.map { case (row, ids) => sheetIdentifiers(normKey(row.category, row.code)) -> row }.toMap
     val untouchedTermByIdentifier: Map[String, ActiveTerm] = activeTerms.filter(t => untouchedSurvivorEdges.contains(t.identifier)).map(t => t.identifier -> t).toMap
     val rowSecondOrderByIndex: Map[Int, RowIssue] = droppedToZero.flatMap { id =>
@@ -203,8 +210,9 @@ object TermSheetClassifier {
       val unintended = unintendedByCreateIndex.get(p.row.index).map(retired =>
         RowIssue("WARN_POSSIBLE_UNINTENDED_CODE_CHANGE",
           s"'${p.row.category}:${p.row.code}' shares its name with retiring '${retired.category}:${retired.code}' -- verify this isn't an unintended code or category change."))
-      RowOutcome(p.row.index, p.rowType, p.row.category, p.row.code, if (errCode.isDefined) "FAILED" else "OK",
-        errCode, errCode.map(c => p.errMsgs.getOrElse(c, "")), rowWarnings(p, ids) ++ unintended.toList, p.row.codeSource)
+      val rowType = if (errCode.isEmpty && unchangedIndices.contains(p.row.index)) "unchanged" else p.rowType
+      RowOutcome(p.row.index, rowType, p.row.category, p.row.code, if (errCode.isDefined) "FAILED" else "OK",
+        errCode, errCode.map(c => p.errMsgs.getOrElse(c, "")), rowWarnings(p, ids) ++ unintended.toList, p.row.codeSource, p.row.name)
     }
 
     val tokensByIndex: Map[Int, List[String]] = finalized.map { case (p, _, tokens) => p.row.index -> tokens }.toMap
@@ -234,6 +242,7 @@ object TermSheetClassifier {
       "toUpdate" -> updates.size,
       "toUpdateLive" -> updates.count(_._1.status == "Live"),
       "toUpdateDraft" -> updates.count(t => t._1.status == "Draft" || t._1.status == "Review"),
+      "unchanged" -> unchangedIndices.size,
       "toRetire" -> retireList.size,
       "errors" -> errorCount,
       "warnings" -> warningCount,
@@ -275,6 +284,7 @@ object TermSheetClassifier {
     r.errMsg.foreach(msg => m.put("errMsg", msg))
     if (r.warnings.nonEmpty) m.put("warnings", toJavaWarningList(r.warnings))
     r.codeSource.foreach(src => m.put("codeSource", src))
+    m.put("name", r.name)
     termStatus.foreach(s => m.put("termStatus", s))
     m
   }
@@ -296,8 +306,9 @@ object TermSheetClassifier {
       else ResponseHandler.ERROR(ResponseCode.CLIENT_ERROR, "ERR_VALIDATION_FAILED", "One or more rows failed validation")
     response.put("valid", java.lang.Boolean.valueOf(result.valid))
       .put("summary", toJavaSummary(result.summary))
-      // Rows whose code was filled in are returned too, so the admin sees each code before committing.
-      .put("rows", result.rows.filter(r => r.errCode.isDefined || r.warnings.nonEmpty || r.codeSource.isDefined).map(r => toJavaRow(r)).asJava)
+      // Every row that will add or change something is returned too, so the admin can see what a commit will do.
+      // Unchanged rows are left out unless they carry an error or warning.
+      .put("rows", result.rows.filter(r => r.errCode.isDefined || r.warnings.nonEmpty || r.rowType != "unchanged").map(r => toJavaRow(r)).asJava)
     withFileWarnings(response, result)
   }
 
@@ -329,13 +340,14 @@ object TermSheetClassifier {
   }
 
   private[managers] def buildCommitSuccessResponse(result: ClassificationResult): Response = {
-    val rows = result.rows.filter(r => r.warnings.nonEmpty || r.codeSource.isDefined).map { r =>
+    val rows = result.rows.filter(r => r.warnings.nonEmpty || r.rowType != "unchanged").map { r =>
       val successRow = r.copy(status = "SUCCESS")
       if (r.rowType == "create") toJavaRow(successRow, Some("Live")) else toJavaRow(successRow)
     }
     val summary = new util.HashMap[String, AnyRef]()
     summary.put("created", result.creates.size.asInstanceOf[Integer])
     summary.put("updated", result.updates.size.asInstanceOf[Integer])
+    summary.put("unchanged", result.summary.getOrElse("unchanged", 0).asInstanceOf[Integer])
     summary.put("retired", result.retireIdentifiers.size.asInstanceOf[Integer])
     summary.put("codesGenerated", result.summary.getOrElse("codesGenerated", 0).asInstanceOf[Integer])
     summary.put("matchedByName", result.summary.getOrElse("matchedByName", 0).asInstanceOf[Integer])
