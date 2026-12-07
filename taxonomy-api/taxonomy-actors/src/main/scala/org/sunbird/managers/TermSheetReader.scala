@@ -207,7 +207,7 @@ object TermSheetReader {
             if (suspiciousCode) List(RowIssue("WARN_SUSPICIOUS_CODE_FORMAT",
               s"Code '$code' looks numeric; the original text may have been altered by spreadsheet auto-formatting.", Some(code)))
             else Nil
-          rowsBuf += SheetRow(keptCount, category, name, code, description, assocList, assocErrors, rowWarnings)
+          rowsBuf += SheetRow(keptCount, category, HtmlText.decode(name), code, HtmlText.decode(description), assocList, assocErrors, rowWarnings)
           keptCount += 1
           if (keptCount > maxRows) {
             failure = Some(ParseFailure("ERR_TOO_MANY_ROWS", s"row limit $maxRows exceeded"))

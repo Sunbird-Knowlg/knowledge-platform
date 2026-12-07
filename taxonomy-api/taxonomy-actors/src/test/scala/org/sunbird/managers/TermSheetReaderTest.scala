@@ -88,6 +88,13 @@ class TermSheetReaderTest extends FlatSpec with Matchers {
     result.rows.head.index shouldBe 0
   }
 
+  it should "decode HTML entities left in names and descriptions by an older export" in {
+    val file = csvFile(rows = List(dataRow("competencyarea", "Communication &amp; Ethics", "", "", "Talk &amp; listen")))
+    val result = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess]
+    result.rows.head.name shouldBe "Communication & Ethics"
+    result.rows.head.description shouldBe "Talk & listen"
+  }
+
   it should "detect a mid-file duplicate header row as WARN_DUPLICATE_HEADER_ROW, keyed by its original row number, and not count it as data" in {
     val file = csvFile(rows = List(
       dataRow("competency", "CM1", "cm1", "", "desc"),

@@ -661,6 +661,17 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.map(_.identifier) shouldBe List("fw1_competency_cm1")
   }
 
+  it should "decode the sanitizer's HTML entities in stored names, so the export and comparisons use plain text" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val node = termNodeWithCategory("fw1_competencyarea_ce", "competencyarea", "ce", "Communication &amp; Ethics", "Live")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(node)))
+
+    val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competencyarea")), 10.seconds)
+    result.map(_.name) shouldBe List("Communication & Ethics")
+  }
+
   it should "make no query and return an empty list when no categories are given" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     // graphDB.getNodeByUniqueIds is intentionally left un-stubbed: this must short-circuit without a query.
