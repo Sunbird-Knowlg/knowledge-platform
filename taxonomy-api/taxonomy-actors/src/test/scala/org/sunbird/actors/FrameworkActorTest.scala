@@ -11,7 +11,8 @@ import org.sunbird.graph.{GraphService, OntologyEngineContext}
 import org.sunbird.graph.dac.model.{Node, Relation, SearchCriteria, SubGraph}
 import org.sunbird.utils.Constants
 import scala.collection.JavaConversions.mapAsJavaMap
-import scala.concurrent.Future
+import scala.concurrent.duration._
+import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.ExecutionContext.Implicits.global
 
 class FrameworkActorTest extends BaseSpec with MockFactory {
@@ -258,6 +259,129 @@ class FrameworkActorTest extends BaseSpec with MockFactory {
     assert("successful".equals(response.getParams.getStatus))
   }
 
+
+  it should "fail 'reviewFramework' operation when the framework has no categories" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    (graphDB.getSubGraph(_: String, _: String, _: Int)).expects(*, *, *).returns(Future(new SubGraph(Map[String, Node](), new util.ArrayList[Relation]()))).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(getValidNode())).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
+
+    val request = getFrameworkRequest()
+    request.getContext.put(Constants.IDENTIFIER, "framework_test")
+    request.getRequest.put(Constants.IDENTIFIER, "framework_test")
+    request.setOperation(Constants.REVIEW_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("failed".equals(response.getParams.getStatus))
+    assert("ERR_INVALID_FRAMEWORK".equals(response.getParams.getErr))
+  }
+
+  it should "return success response for 'rejectFramework' operation when framework is in Review" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val node = getValidNode()
+    node.getMetadata.put("status", "Review")
+    node.getMetadata.put("versionKey", "1234")
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).returns(Future(node))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
+
+    val request = getFrameworkRequest()
+    request.getContext.put(Constants.IDENTIFIER, "framework_test")
+    request.getRequest.put(Constants.IDENTIFIER, "framework_test")
+    request.setOperation(Constants.REJECT_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("successful".equals(response.getParams.getStatus))
+    assert("framework_test".equals(response.getResult.get(Constants.NODE_ID)))
+    assert("Draft".equals(request.getRequest.get(Constants.STATUS)))
+    assert("Review".equals(request.getRequest.get("prevStatus")))
+  }
+
+  it should "fail 'rejectFramework' operation when framework is not in Review" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val node = getValidNode()
+    node.getMetadata.put("status", "Draft")
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+
+    val request = getFrameworkRequest()
+    request.getContext.put(Constants.IDENTIFIER, "framework_test")
+    request.getRequest.put(Constants.IDENTIFIER, "framework_test")
+    request.setOperation(Constants.REJECT_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("failed".equals(response.getParams.getStatus))
+    assert("ERR_INVALID_REQUEST".equals(response.getParams.getErr))
+    assert("Framework not in Review status.".equals(response.getParams.getErrmsg))
+  }
+
+  it should "return framework from the graph for 'readFramework' in edit mode" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    (graphDB.getSubGraph(_: String, _: String, _: Int)).expects(*, *, *).returns(Future(new SubGraph(Map[String, Node](), new util.ArrayList[Relation]()))).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(getValidNode())).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
+
+    val request = getFrameworkRequest()
+    request.getContext.put("identifier", "framework_test")
+    request.putAll(mapAsJavaMap(Map(Constants.IDENTIFIER -> "framework_test", Constants.CATEGORIES -> "", Constants.MODE -> "edit")))
+    request.setOperation(Constants.READ_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("successful".equals(response.getParams.getStatus))
+    assert(response.getResult.containsKey(Constants.FRAMEWORK))
+  }
+
+  it should "fail 'readFramework' in edit mode when identifier is blank" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val request = getFrameworkRequest()
+    request.putAll(mapAsJavaMap(Map(Constants.IDENTIFIER -> "", Constants.CATEGORIES -> "", Constants.MODE -> "edit")))
+    request.setOperation(Constants.READ_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("failed".equals(response.getParams.getStatus))
+    assert("ERR_INVALID_REQUEST".equals(response.getParams.getErr))
+  }
+
+  it should "set status Live with prevStatus and lastStatusChangedOn for 'publishFramework' operation" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val channel = new Node("domain", "DATA_NODE", "Channel")
+    channel.setIdentifier("sunbird")
+    channel.setObjectType("Channel")
+    channel.setMetadata(new util.HashMap[String, AnyRef]() {
+      {
+        put("identifier", "sunbird")
+        put("objectType", "Channel")
+        put("name", "Channel")
+      }
+    })
+    val framework = getValidNode()
+    framework.getMetadata.put("status", "Draft")
+    val updated = Promise[Node]()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).onCall((_: String, id: String, _: Boolean, _: Request) => Future(if (id == "sunbird") channel else framework)).anyNumberOfTimes()
+    (graphDB.getSubGraph(_: String, _: String, _: Int)).expects(*, *, *).returns(Future(new SubGraph(Map("framework_test" -> framework), new util.ArrayList[Relation]()))).anyNumberOfTimes()
+    (graphDB.saveExternalProps(_: Request)).expects(*).returns(Future(getSuccessfulResponse())).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => {
+      updated.trySuccess(n)
+      Future(n)
+    })
+
+    val request = getFrameworkRequest()
+    request.getContext.put(Constants.IDENTIFIER, "framework_test")
+    request.putAll(mapAsJavaMap(Map(Constants.IDENTIFIER -> "framework_test", "channel" -> "sunbird")))
+    request.setOperation(Constants.PUBLISH_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("successful".equals(response.getParams.getStatus))
+
+    val saved = Await.result(updated.future, 10.seconds)
+    assert("Live".equals(saved.getMetadata.get("status")))
+    assert("Draft".equals(saved.getMetadata.get("prevStatus")))
+    assert(saved.getMetadata.get("lastStatusChangedOn") != null)
+  }
 
   private def getFrameworkOfNode(): Node = {
     val node = new Node()

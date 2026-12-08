@@ -526,6 +526,126 @@ class TestContentActor extends BaseSpec with MockFactory {
         assert(response.getParams.getErrmsg == "Review Operation Can't Be Applied On Node Under Processing State")
     }
 
+    it should "return success response for 'refreshBodyContent' for document mimeType" in {
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        implicit val ss = mock[StorageService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNodeForReview("do_123", "application/pdf", "LearningResource", "Content", "https://sunbirddev.blob.core.windows.net/sunbird-content-dev/content/do_11316726916397465612760/artifact/sample.pdf")
+        node.getMetadata.put("contentType", "Resource")
+        node.getMetadata.put("status", "Live")
+        node.getMetadata.put("organisationBoardIds", new util.ArrayList[String](){{add("ncf_board_cbse")}})
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+        (graphDB.readExternalProps(_: Request, _: List[String])).expects(*, *).returns(Future(new Response())).anyNumberOfTimes()
+        val nodes: util.List[Node] = getCategoryNode()
+        (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(nodes)).anyNumberOfTimes()
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.getRequest.put("lastPublishedBy", "Support Team")
+        request.setOperation("refreshBodyContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert("successful".equals(response.getParams.getStatus))
+        assert(response.getResult.get("publishStatus") == "Refresh Body Event for Content Id 'do_123' is pushed Successfully!")
+    }
+
+    it should "return client exception for 'refreshBodyContent' if published by is blank" in {
+        implicit val ss = mock[StorageService]
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.getRequest.put("lastPublishedBy", " ")
+        request.setOperation("refreshBodyContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert(response.getResponseCode == ResponseCode.CLIENT_ERROR)
+        assert(response.getParams.getErr == "ERR_CONTENT_BLANK_PUBLISHER")
+    }
+
+    it should "through client exception for 'refreshBodyContent' if node is under processing" in {
+        implicit val ss = mock[StorageService]
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNodeForReview("do_123", "application/pdf", "LearningResource", "Content", "https://sunbirddev.blob.core.windows.net/sunbird-content-dev/content/do_11316726916397465612760/artifact/sample.pdf")
+        node.getMetadata.put("contentType", "Resource")
+        node.getMetadata.put("status", "Processing")
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+        (graphDB.readExternalProps(_: Request, _: List[String])).expects(*, *).returns(Future(new Response())).anyNumberOfTimes()
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.getRequest.put("lastPublishedBy", "Support Team")
+        request.setOperation("refreshBodyContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert(response.getResponseCode == ResponseCode.CLIENT_ERROR)
+        assert(response.getParams.getErr == "ERR_NODE_ACCESS_DENIED")
+        assert(response.getParams.getErrmsg == "Refresh Body Operation Can't Be Applied On Node Under Processing State")
+    }
+
+    it should "skip Competency Framework validation for 'refreshBodyContent' on Draft content" in {
+        implicit val ss = mock[StorageService]
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNodeForReview("do_123", "application/pdf", "Competency Framework", "Content", "https://sunbirddev.blob.core.windows.net/sunbird-content-dev/content/do_11316726916397465612760/artifact/sample.pdf")
+        node.getMetadata.put("contentType", "Resource")
+        node.getMetadata.put("status", "Draft")
+        // No readExternalProps expectation: any hierarchy fetch by the CF validator would fail this test.
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.getRequest.put("lastPublishedBy", "Support Team")
+        request.setOperation("refreshBodyContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert("successful".equals(response.getParams.getStatus))
+    }
+
+    it should "through client exception for 'reviewContent' if Competency Framework hierarchy is invalid" in {
+        implicit val ss = mock[StorageService]
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNodeForReview("do_123", "application/vnd.ekstep.content-collection", "Competency Framework", "Content", "")
+        node.getMetadata.put("contentType", "Framework")
+        node.getMetadata.put("status", "Draft")
+        mockInvalidCompetencyFrameworkHierarchy(graphDB, node)
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.setOperation("reviewContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert(response.getResponseCode == ResponseCode.CLIENT_ERROR)
+        assert(response.getParams.getErr == "ERR_COMPETENCY_FRAMEWORK_VALIDATION")
+        assert(response.getParams.getErrmsg.contains("signupBy is required"))
+    }
+
+    it should "through client exception for 'publishContent' if Competency Framework hierarchy is invalid" in {
+        implicit val ss = mock[StorageService]
+        implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+        val graphDB = mock[GraphService]
+        (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+        val node = getNodeForReview("do_123", "application/vnd.ekstep.content-collection", "Competency Framework", "Content", "")
+        node.getMetadata.put("contentType", "Framework")
+        node.getMetadata.put("status", "Review")
+        mockInvalidCompetencyFrameworkHierarchy(graphDB, node)
+        val request = getContentRequest()
+        request.getContext.put("identifier", "do_123")
+        request.getRequest.put("lastPublishedBy", "Support Team")
+        request.setOperation("publishContent")
+        val response = callActor(request, Props(new ContentActor()))
+        assert(response.getResponseCode == ResponseCode.CLIENT_ERROR)
+        assert(response.getParams.getErr == "ERR_COMPETENCY_FRAMEWORK_VALIDATION")
+        assert(response.getParams.getErrmsg.contains("signupBy is required"))
+    }
+
+    private def mockInvalidCompetencyFrameworkHierarchy(graphDB: GraphService, node: Node): Unit = {
+        // Root Competency Framework without signupBy, so the CF validator rejects it.
+        val hierarchy = "{\"identifier\":\"do_123\",\"objectType\":\"Content\",\"primaryCategory\":\"Competency Framework\",\"sector\":{\"name\":\"Sector A\",\"domain\":\"Domain A\"},\"signupBy\":\"\",\"enrollmentType\":\"Open\",\"children\":[]}"
+        val response = ResponseHandler.OK()
+        response.put("hierarchy", hierarchy)
+        (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
+        (graphDB.readExternalProps(_: Request, _: List[String])).expects(*, *).returns(Future(response)).anyNumberOfTimes()
+        val nodes: util.List[Node] = getCategoryNode()
+        (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(nodes)).anyNumberOfTimes()
+    }
+
     private def getNodeForReview(id: String, mimeType: String, primaryCategory: String, objType: String,  artifactUrl: String): Node = {
         val node = new Node()
         node.setIdentifier(id)
