@@ -372,6 +372,34 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
   }
 
+  it should "flag ERR_SELF_ASSOCIATION when a name-matched row links to its own existing code" in {
+    // The row has no code, so the reader can't see the self-link; it gets ps1 by name and then points at ps1.
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val rows = List(sheetRow(0, "competency", "Patient Safety", "", assoc = List("competency:ps1")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
+    result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
+    result.valid shouldBe false
+    result.updates shouldBe empty
+  }
+
+  it should "flag ERR_SELF_ASSOCIATION when a row links to the code generated for it" in {
+    val rows = List(sheetRow(0, "competency", "Patient Safety", "", assoc = List("competency:patient_safety")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency"))
+    result.rows.head.code shouldBe "patient_safety"
+    result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
+    result.creates shouldBe empty
+  }
+
+  it should "still link a blank-code row to another term by that term's code" in {
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Safety", ""),
+      sheetRow(1, "skill", "Hand Hygiene", "", assoc = List("competency:ps1")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.errCode) shouldBe empty
+    result.creates.map { case (row, ids) => row.name -> ids } shouldBe List("Hand Hygiene" -> List("fw1_competency_ps1"))
+  }
+
   it should "flag ERR_DANGLING_ASSOCIATION when a token matches neither a code nor a name" in {
     val rows = List(sheetRow(0, "skill", "S", "", assoc = List("competency:Nothing Here")))
     val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency", "skill"))

@@ -124,7 +124,11 @@ object TermSheetClassifier {
           .orElse(activeByKey.get(k).filterNot(t => retiredIdSet.contains(t.identifier)).map(_.identifier))
         val byName = if (byCode.isDefined) Nil
           else identifiersByName.getOrElse((parts(0).trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(parts(1))), Nil)
+        // The reader only catches a self-link against a typed code; a generated or name-matched code is
+        // only known here, so check every resolved token against the row's own term.
         (byCode, byName) match {
+          case (Some(id), _) if selfId.contains(id) =>
+            issues += RowIssue("ERR_SELF_ASSOCIATION", s"Term '${row.category}:${row.name}' cannot associate with itself.", Some(token))
           case (Some(id), _) => ids += id; tokensOk += token
           case (None, List(id)) if selfId.contains(id) =>
             issues += RowIssue("ERR_SELF_ASSOCIATION", s"Term '${row.category}:${row.name}' cannot associate with itself.", Some(token))
