@@ -244,9 +244,8 @@ object TermBulkManager {
           identifier = n.getIdentifier,
           category = md.getOrDefault("category", "").asInstanceOf[String],
           code = md.getOrDefault("code", "").asInstanceOf[String],
-          // Stored text is HTML-escaped by the sanitizer; the sheet works in plain text.
-          name = HtmlText.decode(md.getOrDefault("name", "").asInstanceOf[String]),
-          description = HtmlText.decode(md.getOrDefault("description", "").asInstanceOf[String]),
+          name = md.getOrDefault("name", "").asInstanceOf[String],
+          description = md.getOrDefault("description", "").asInstanceOf[String],
           status = md.getOrDefault("status", "").asInstanceOf[String],
           associations = Option(n.getOutRelations).map(_.asScala
             .filter(r => StringUtils.equals(r.getRelationType, ASSOCIATION_RELATION))

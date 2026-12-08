@@ -29,9 +29,9 @@ object TermCodeGenerator {
   private def maxCodeLength: Int = Platform.getInteger("competencyframework.bulk.generated_code_max_length", 50)
   private val WHITESPACE_RE = "[\\s\\u00A0\\u200B]+"
 
-  /** How names are compared: HTML entities decoded, trimmed, inner whitespace collapsed, case-insensitive (Locale.ROOT). */
+  /** How names are compared: trimmed, inner whitespace collapsed, case-insensitive (Locale.ROOT). */
   def normName(name: String): String =
-    HtmlText.decode(Option(name).getOrElse("")).replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
+    Option(name).getOrElse("").replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
 
   /** A lowercase [a-z0-9_] token: transliterated, every other run of characters collapsed to one `_`. */
   private def toToken(text: String): String =

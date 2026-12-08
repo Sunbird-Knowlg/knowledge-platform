@@ -130,9 +130,10 @@ class TermCodeGeneratorTest extends FlatSpec with Matchers {
     TermCodeGenerator.assignCodes(rows, actives, Set.empty).map(_.code) shouldBe List("a_3", "a_4", "a", "a_2")
   }
 
-  it should "match a sheet name with '&' to a stored name the sanitizer saved as '&amp;'" in {
+  it should "match a sheet name with '&' to the name the sanitizer stored for it" in {
     val rows = List(row(0, "competencyarea", "Communication & Ethics"))
-    val actives = List(active("competencyarea", "communication_ethics", "Communication &amp; Ethics"))
+    val stored = org.sunbird.common.HtmlSanitizer.sanitizeStrict("Communication & Ethics")
+    val actives = List(active("competencyarea", "communication_ethics", stored))
     val assigned = TermCodeGenerator.assignCodes(rows, actives, Set.empty)
     assigned.map(_.code) shouldBe List("communication_ethics")
     assigned.head.codeSource shouldBe Some(TermCodeGenerator.MATCHED_BY_NAME)

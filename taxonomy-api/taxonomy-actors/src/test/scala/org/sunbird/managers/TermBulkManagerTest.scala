@@ -546,9 +546,10 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
       sheetRow(1, "skill", "SK1", "sk1")
     )
     val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
-    val update = result.planUpdates.find(u => u.category == "competency" && u.code == "cm1").get
-    update.changes.associationsAdded shouldBe empty
-    update.changes.associationsRemoved shouldBe empty
+    // Nothing changed, so the row is counted as unchanged and left out of the update plan entirely.
+    result.planUpdates.find(u => u.category == "competency" && u.code == "cm1") shouldBe None
+    result.summary("unchanged") shouldBe 2
+    result.summary("toUpdate") shouldBe 0
   }
 
   it should "count a Review-status match under toUpdateDraft, not toUpdateLive, so toUpdateLive+toUpdateDraft never undercounts toUpdate" in {
@@ -732,15 +733,30 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.map(_.identifier) shouldBe List("fw1_competency_cm1")
   }
 
-  it should "decode the sanitizer's HTML entities in stored names, so the export and comparisons use plain text" in {
+  it should "return a stored name with '&' as plain text, as the sanitizer saved it" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
-    val node = termNodeWithCategory("fw1_competencyarea_ce", "competencyarea", "ce", "Communication &amp; Ethics", "Live")
+    val stored = org.sunbird.common.HtmlSanitizer.sanitizeStrict("Communication & Ethics")
+    val node = termNodeWithCategory("fw1_competencyarea_ce", "competencyarea", "ce", stored, "Live")
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(node)))
 
     val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competencyarea")), 10.seconds)
     result.map(_.name) shouldBe List("Communication & Ethics")
+  }
+
+  it should "count a re-uploaded row with '&', quotes and '+' in its name as unchanged" in {
+    val name = "Communication & Ethics: Tom's \"C++\""
+    val description = "Talk & listen"
+    val sanitize = org.sunbird.common.HtmlSanitizer.sanitizeStrict _
+    val active = List(TermSheetClassifier.ActiveTerm("fw1_competencyarea_ce", "competencyarea", "ce",
+      sanitize(name), sanitize(description), "Live"))
+    val rows = List(sheetRow(0, "competencyarea", name, "", description = description))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competencyarea"))
+    result.summary("unchanged") shouldBe 1
+    result.summary("toUpdate") shouldBe 0
+    result.summary("toCreate") shouldBe 0
+    result.summary("toRetire") shouldBe 0
   }
 
   it should "make no query and return an empty list when no categories are given" in {
