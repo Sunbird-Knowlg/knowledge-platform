@@ -3,7 +3,8 @@ name: Pull Request Checks
 on:
   pull_request:
     branches:
-      - '*'
+      # '**' (not '*') so PRs into branches with a '/' (feat/..., security/...) are checked too.
+      - '**'
 # Least-privilege default; jobs that need write access (test-reporter, PR comment)
 # declare their own permissions block below.
 permissions:
