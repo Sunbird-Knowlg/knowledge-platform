@@ -529,13 +529,14 @@ object AssessmentV5Manager {
         case "single" => {
           val correctResp = responseData.getOrDefault("correctResponse", Map().asJava).asInstanceOf[util.Map[String, AnyRef]].get("value").asInstanceOf[Integer]
           val label = options.toList.filter(op => op.get("value").asInstanceOf[Integer] == correctResp).head.get("label").asInstanceOf[String]
-          val answer = """<div class="anwser-container"><div class="anwser-body">answer_html</div></div>""".replace("answer_html", HtmlSanitizer.escapeHtml(label))
+          // Option labels are rich-text HTML (e.g. <p>Wheat</p>): sanitize, don't escape, or the markup shows as text.
+          val answer = """<div class="anwser-container"><div class="anwser-body">answer_html</div></div>""".replace("answer_html", HtmlSanitizer.sanitizeRichText(label))
           answer
         }
         case "multiple" => {
           val correctResp = responseData.getOrDefault("correctResponse", Map().asJava).asInstanceOf[util.Map[String, AnyRef]].get("value").asInstanceOf[util.List[Integer]]
           val singleAns = """<div class="anwser-body">answer_html</div>"""
-          val answerList: List[String] = options.toList.filter(op => correctResp.contains(op.get("value").asInstanceOf[Integer])).map(op => singleAns.replace("answer_html", HtmlSanitizer.escapeHtml(op.get("label").asInstanceOf[String]))).toList
+          val answerList: List[String] = options.toList.filter(op => correctResp.contains(op.get("value").asInstanceOf[Integer])).map(op => singleAns.replace("answer_html", HtmlSanitizer.sanitizeRichText(op.get("label").asInstanceOf[String]))).toList
           val answer = """<div class="anwser-container">answer_div</div>""".replace("answer_div", answerList.mkString(""))
           answer
         }
@@ -644,7 +645,11 @@ object AssessmentV5Manager {
           val mediaData: util.Map[String, AnyRef] = media.asScala.toList.filter(map => StringUtils.equalsIgnoreCase(value, map.getOrElse("id", "").asInstanceOf[String])).flatten.toMap.asJava
           val src = mediaData.getOrDefault("src", "").asInstanceOf[String]
           val thumbnail = mediaData.getOrDefault("thumbnail", "").asInstanceOf[String]
-          val solutionStr = """<video data-asset-variable="media_identifier" width="400" controls="" poster="thumbnail_url"><source type="video/mp4" src="media_source_url"><source type="video/webm" src="media_source_url"></video>""".replace("media_identifier", value).replace("thumbnail_url", thumbnail).replace("media_source_url", src)
+          // Stored plain text is not HTML-encoded, so escape it here, where it goes into HTML attributes.
+          val solutionStr = """<video data-asset-variable="media_identifier" width="400" controls="" poster="thumbnail_url"><source type="video/mp4" src="media_source_url"><source type="video/webm" src="media_source_url"></video>"""
+            .replace("media_identifier", HtmlSanitizer.escapeHtml(value))
+            .replace("thumbnail_url", HtmlSanitizer.escapeHtml(thumbnail))
+            .replace("media_source_url", HtmlSanitizer.escapeHtml(src))
           solutionStr
         }
       }
