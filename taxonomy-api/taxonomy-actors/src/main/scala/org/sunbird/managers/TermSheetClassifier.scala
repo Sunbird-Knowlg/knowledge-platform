@@ -205,11 +205,30 @@ object TermSheetClassifier {
       ).map(p => p.row.index -> retired)
     }.toMap
 
+    // A sheet has no codes, so renaming a row reads as "new term + old one missing": the new name is
+    // created and the old term retired, and whatever linked to the old term loses it. Flag the likely
+    // case: exactly one new term and exactly one retiring term in the same level under the same parents.
+    val renamedByCreateIndex: Map[Int, ActiveTerm] = {
+      def place(category: String, parents: List[String]) = (category.trim.toLowerCase(Locale.ROOT), parents.toSet)
+      val newByPlace = finalized.collect {
+        case (p, ids, _) if p.rowType == "create" && p.errors.isEmpty && !unintendedByCreateIndex.contains(p.row.index) =>
+          place(p.row.category, ids) -> p.row.index
+      }.groupBy(_._1)
+      val retiringByPlace = retireList.filterNot(r => unintendedByCreateIndex.values.exists(_.identifier == r.identifier))
+        .groupBy(r => place(r.category, r.associations))
+      newByPlace.collect {
+        case (k, List((_, index))) if retiringByPlace.get(k).exists(_.size == 1) => index -> retiringByPlace(k).head
+      }
+    }
+
     val rowOutcomes: List[RowOutcome] = finalized.map { case (p, ids, _) =>
       val errCode = p.errors.headOption
       val unintended = unintendedByCreateIndex.get(p.row.index).map(retired =>
         RowIssue("WARN_POSSIBLE_UNINTENDED_CODE_CHANGE",
           s"'${p.row.category}:${p.row.code}' shares its name with retiring '${retired.category}:${retired.code}' -- verify this isn't an unintended code or category change."))
+        .orElse(renamedByCreateIndex.get(p.row.index).map(old =>
+          RowIssue("WARN_POSSIBLE_RENAME",
+            s"Renamed from '${old.name}'? A rename adds '${p.row.name}' as new and retires '${old.name}', so anything linked to '${old.name}' won't move over.")))
       val rowType = if (errCode.isEmpty && unchangedIndices.contains(p.row.index)) "unchanged" else p.rowType
       RowOutcome(p.row.index, rowType, p.row.category, p.row.code, if (errCode.isDefined) "FAILED" else "OK",
         errCode, errCode.map(c => p.errMsgs.getOrElse(c, "")), rowWarnings(p, ids) ++ unintended.toList, p.row.codeSource, p.row.name)
@@ -254,15 +273,28 @@ object TermSheetClassifier {
       creates, updates, retireList.map(_.identifier), fileWarnings)
   }
 
+  /**
+   * The downloaded sheet, in the same columns an admin authors (no Code), with parents linked by
+   * name, so adding a row needs nothing but names. On re-upload each row finds its term again by
+   * name (see TermCodeGenerator). A link falls back to `category:code` only where a name can't
+   * stand in for it: it is shared by two terms in the level, or holds the `,` or `:` the
+   * Associated Terms cell uses as separators.
+   */
   private[managers] def buildDownloadRows(activeTerms: List[ActiveTerm], attachedCategories: Set[String]): List[List[String]] =
     if (activeTerms.nonEmpty) {
       val byIdentifier: Map[String, ActiveTerm] = activeTerms.map(t => t.identifier -> t).toMap
-      activeTerms.sortBy(t => (t.category, t.code)).map { t =>
-        val tokens = t.associations.flatMap(byIdentifier.get).map(target => s"${target.category}:${target.code}")
-        List(t.category, t.name, t.code, tokens.mkString(","), t.description)
+      val nameCounts: Map[(String, String), Int] = activeTerms
+        .groupBy(t => (t.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(t.name))).map { case (k, ts) => k -> ts.size }
+      def link(target: ActiveTerm): String = {
+        val nameIsUnique = nameCounts.getOrElse((target.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(target.name)), 0) == 1
+        val nameIsSafe = target.name.trim.nonEmpty && !target.name.exists(c => c == ',' || c == ':')
+        s"${target.category}:${if (nameIsUnique && nameIsSafe) target.name.trim else target.code}"
+      }
+      activeTerms.sortBy(t => (t.category, t.name.toLowerCase(Locale.ROOT), t.code)).map { t =>
+        List(t.category, t.name, t.associations.flatMap(byIdentifier.get).map(link).mkString(","), t.description)
       }
     } else {
-      attachedCategories.toList.sorted.map(category => List(category, "", "", "", ""))
+      attachedCategories.toList.sorted.map(category => List(category, "", "", ""))
     }
 
   private def toJavaWarningList(warnings: List[RowIssue]): util.List[util.Map[String, AnyRef]] =

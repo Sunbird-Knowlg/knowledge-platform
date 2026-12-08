@@ -30,10 +30,13 @@ import scala.util.control.Breaks.{break, breakable}
  */
 object TermSheetReader {
 
-  /** Every column, in order: the downloaded sheet's header and the header-repeat check use this. */
+  /** Every column a sheet may have, in order. */
   val HEADERS: List[String] = List("Category", "Name", "Code", "Associated Terms", "Description")
   private val CODE_HEADER = "Code"
-  /** Code is optional: a sheet without the column reads as if every Code cell were blank (see TermCodeGenerator). */
+  /**
+   * Code is optional: a sheet without the column reads as if every Code cell were blank (see
+   * TermCodeGenerator). The download writes these columns only, so admins work in names.
+   */
   val REQUIRED_HEADERS: List[String] = HEADERS.filterNot(_ == CODE_HEADER)
 
   case class RowIssue(code: String, msg: String, token: Option[String] = None)

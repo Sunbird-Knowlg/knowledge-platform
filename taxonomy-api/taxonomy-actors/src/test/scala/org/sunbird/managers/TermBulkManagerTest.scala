@@ -578,6 +578,77 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.rows.head.warnings.map(_.code) should not contain "WARN_POSSIBLE_UNINTENDED_CODE_CHANGE"
   }
 
+  it should "warn WARN_POSSIBLE_RENAME when one new term and one retiring term sit in the same level under the same parents" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "skill", "Pain Evaluation", "", assoc = List("competency:Patient Assessment")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.retireIdentifiers shouldBe List("fw1_skill_pain")
+    val warning = result.rows.find(_.name == "Pain Evaluation").get.warnings.find(_.code == "WARN_POSSIBLE_RENAME")
+    warning.map(_.msg).get should include("Pain Assessment")
+    result.valid shouldBe true
+  }
+
+  it should "NOT warn WARN_POSSIBLE_RENAME when two new terms share the place of the one retiring term" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "skill", "Pain Evaluation", "", assoc = List("competency:Patient Assessment")),
+      sheetRow(2, "skill", "Pain Scoring", "", assoc = List("competency:Patient Assessment")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.warnings).map(_.code) should not contain "WARN_POSSIBLE_RENAME"
+  }
+
+  it should "NOT warn WARN_POSSIBLE_RENAME when the new term sits under a different parent from the retiring one" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_competency_ic", "competency", "ic", "Infection Control"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "competency", "Infection Control", ""),
+      sheetRow(2, "skill", "Using PPE", "", assoc = List("competency:Infection Control")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.warnings).map(_.code) should not contain "WARN_POSSIBLE_RENAME"
+  }
+
+  it should "build a download with no Code column and link parents by name" in {
+    val area = activeTerm("fw1_area_ce", "competencyarea", "communication_ethics", "Communication & Ethics")
+    val comp = activeTerm("fw1_competency_pc", "competency", "patient_communication", "Patient Communication").copy(associations = List("fw1_area_ce"))
+    TermSheetClassifier.buildDownloadRows(List(comp, area), Set("competencyarea", "competency")) shouldBe List(
+      List("competency", "Patient Communication", "competencyarea:Communication & Ethics", ""),
+      List("competencyarea", "Communication & Ethics", "", ""))
+  }
+
+  it should "build a download that links by code where a name can't stand in: shared by two terms in the level, or holding ',' or ':'" in {
+    val dupA = activeTerm("fw1_competency_a", "competency", "basics", "Basics")
+    val dupB = activeTerm("fw1_competency_b", "competency", "basics_2", "Basics")
+    val comma = activeTerm("fw1_competency_c", "competency", "safety_quality", "Safety, Quality")
+    val colon = activeTerm("fw1_competency_d", "competency", "care_part_1", "Care: Part 1")
+    val skill = activeTerm("fw1_skill_s", "skill", "s", "S").copy(associations = List("fw1_competency_a", "fw1_competency_c", "fw1_competency_d"))
+    val rows = TermSheetClassifier.buildDownloadRows(List(dupA, dupB, comma, colon, skill), Set("competency", "skill"))
+    rows.find(_(0) == "skill").get(2) shouldBe "competency:basics,competency:safety_quality,competency:care_part_1"
+  }
+
+  it should "read a downloaded sheet as unchanged when it is uploaded again untouched" in {
+    val area = activeTerm("fw1_area_ce", "competencyarea", "communication_ethics", "Communication & Ethics")
+    val comp = activeTerm("fw1_competency_pc", "competency", "patient_communication", "Patient Communication").copy(associations = List("fw1_area_ce"))
+    val rows = TermSheetClassifier.buildDownloadRows(List(area, comp), Set("competencyarea", "competency")).zipWithIndex.map {
+      case (cols, i) => sheetRow(i, cols(0), cols(1), "", assoc = cols(2).split(",").filter(_.nonEmpty).toList, description = cols(3))
+    }
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, List(area, comp), Set("competencyarea", "competency"))
+    result.valid shouldBe true
+    result.summary("unchanged") shouldBe 2
+    result.summary("toCreate") shouldBe 0
+    result.summary("toUpdate") shouldBe 0
+    result.summary("toRetire") shouldBe 0
+  }
+
   it should "flag ERR_DUPLICATE_CODE for a create row whose (Category, Code) matches a previously-retired term's key, fed in via fetchRetiredTermKeys" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
@@ -1042,10 +1113,8 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     response.getResult.get("fileUrl") shouldBe "https://cdn.example.com/competencyframework/csv/terms.csv"
     response.getResult.get("ttl") shouldBe "86400"
 
-    records.head.asScala.toList shouldBe TermSheetReader.HEADERS
-    val dataRow = records(1).asScala.toList
-    dataRow(0) shouldBe "competency"
-    dataRow(2) shouldBe "cm1"
+    records.head.asScala.toList shouldBe TermSheetReader.REQUIRED_HEADERS
+    records(1).asScala.toList shouldBe List("competency", "CM1", "", "")
   }
 
   it should "upload a .csv with one placeholder row per attached category (Category filled in, everything else blank) when the framework has zero terms" in {
@@ -1073,10 +1142,10 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
 
     Await.result(TermBulkManager.downloadTerms(request), 10.seconds)
 
-    records.head.asScala.toList shouldBe TermSheetReader.HEADERS
+    records.head.asScala.toList shouldBe TermSheetReader.REQUIRED_HEADERS
     records.tail.map(_.asScala.toList) shouldBe List(
-      List("competency", "", "", "", ""),
-      List("skill", "", "", "", "")
+      List("competency", "", "", ""),
+      List("skill", "", "", "")
     )
   }
 }
