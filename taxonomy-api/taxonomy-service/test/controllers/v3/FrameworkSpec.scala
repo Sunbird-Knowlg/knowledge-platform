@@ -35,7 +35,7 @@ class FrameworkSpec extends BaseSpec {
 
         "return success response for read framework API" in {
             val controller = app.injector.instanceOf[controllers.v3.FrameworkController]
-            val result = controller.readFramework("do_123", Option(""),Option("") )(FakeRequest())
+            val result = controller.readFramework("do_123", Option(""),Option(""), Option(""))(FakeRequest())
             isOK(result)
             status(result) must equalTo(OK)
         }
@@ -57,6 +57,27 @@ class FrameworkSpec extends BaseSpec {
         "return success response for publish framework API" in {
             val controller = app.injector.instanceOf[controllers.v3.FrameworkController]
             val result = controller.publish("do_123")(FakeRequest())
+            isOK(result)
+            status(result) must equalTo(OK)
+        }
+
+        "return success response for review framework API" in {
+            val controller = app.injector.instanceOf[controllers.v3.FrameworkController]
+            val result = controller.reviewFramework("do_123")(FakeRequest())
+            isOK(result)
+            status(result) must equalTo(OK)
+        }
+
+        "return success response for reject framework API" in {
+            val controller = app.injector.instanceOf[controllers.v3.FrameworkController]
+            val result = controller.rejectFramework("do_123")(FakeRequest())
+            isOK(result)
+            status(result) must equalTo(OK)
+        }
+
+        "return success response for read framework API in edit mode" in {
+            val controller = app.injector.instanceOf[controllers.v3.FrameworkController]
+            val result = controller.readFramework("do_123", Option(""), Option(""), Option("edit"))(FakeRequest())
             isOK(result)
             status(result) must equalTo(OK)
         }
