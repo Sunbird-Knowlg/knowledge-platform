@@ -10,7 +10,7 @@ import scala.jdk.CollectionConverters._
 
 class TermSheetReaderTest extends FlatSpec with Matchers {
 
-  private val HEADERS = TermSheetReader.REQUIRED_HEADERS
+  private val HEADERS = TermSheetReader.HEADERS
   private val UTF8_BOM: Array[Byte] = Array(0xEF.toByte, 0xBB.toByte, 0xBF.toByte)
 
   private def csvFile(headers: List[String] = HEADERS, rows: List[List[String]] = Nil): File = {
@@ -86,6 +86,13 @@ class TermSheetReaderTest extends FlatSpec with Matchers {
     val result = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess]
     result.rows should have size 1
     result.rows.head.index shouldBe 0
+  }
+
+  it should "read names and descriptions with special characters exactly as typed" in {
+    val file = csvFile(rows = List(dataRow("competencyarea", "Communication & Ethics", "", "", "Talk & listen, Tom's \"notes\"")))
+    val result = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess]
+    result.rows.head.name shouldBe "Communication & Ethics"
+    result.rows.head.description shouldBe "Talk & listen, Tom's \"notes\""
   }
 
   it should "detect a mid-file duplicate header row as WARN_DUPLICATE_HEADER_ROW, keyed by its original row number, and not count it as data" in {
@@ -213,5 +220,34 @@ class TermSheetReaderTest extends FlatSpec with Matchers {
     val r = result.rows.head
     r.code shouldBe "2024-01-02"
     r.rowWarnings.map(_.code) should contain("WARN_SUSPICIOUS_CODE_FORMAT")
+  }
+
+  it should "read a sheet with no Code column, treating every row's code as blank" in {
+    val noCode = List("Category", "Name", "Associated Terms", "Description")
+    val file = csvFile(headers = noCode, rows = List(
+      List("competency", "Patient Safety", "", "desc"),
+      List("skill", "Hand Hygiene", "competency:Patient Safety", "")
+    ))
+    val result = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess]
+    result.rows.map(_.code) shouldBe List("", "")
+    result.rows.map(_.name) shouldBe List("Patient Safety", "Hand Hygiene")
+    result.rows(1).associatedTermsRaw shouldBe List("competency:Patient Safety")
+    result.rows.flatMap(_.rowErrors) shouldBe empty
+  }
+
+  it should "still fail with ERR_MISSING_HEADER when Code is absent along with another required column" in {
+    val file = csvFile(headers = List("Category", "Name", "Description"), rows = List(List("competency", "CM1", "")))
+    val failure = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseFailure]
+    failure.errCode shouldBe "ERR_MISSING_HEADER"
+    failure.errMsg should include("Associated Terms")
+    failure.errMsg should not include "Code"
+  }
+
+  it should "skip a repeated header row in a sheet with no Code column" in {
+    val noCode = List("Category", "Name", "Associated Terms", "Description")
+    val file = csvFile(headers = noCode, rows = List(noCode, List("competency", "CM1", "", "")))
+    val result = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess]
+    result.rows.map(_.name) shouldBe List("CM1")
+    result.skippedHeaderRows should have size 1
   }
 }

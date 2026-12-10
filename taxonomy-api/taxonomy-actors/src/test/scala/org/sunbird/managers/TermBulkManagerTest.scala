@@ -237,9 +237,211 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     }
   }
 
-  it should "flag ERR_TERM_CODE_REQUIRED for a row with a blank code" in {
-    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "X", "")), Nil, Set("competency"))
-    result.rows.head.errCode shouldBe Some("ERR_TERM_CODE_REQUIRED")
+  it should "flag ERR_TERM_NAME_REQUIRED for a row with a blank name, with or without a code" in {
+    val rows = List(sheetRow(0, "competency", "", ""), sheetRow(1, "competency", " ", "cm1"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency"))
+    result.valid shouldBe false
+    result.rows.map(_.errCode) shouldBe List(Some("ERR_TERM_NAME_REQUIRED"), Some("ERR_TERM_NAME_REQUIRED"))
+  }
+
+  it should "create a row with a blank code under a code generated from its name, reported as generated" in {
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Patient Safety", "")), Nil, Set("competency"))
+    result.valid shouldBe true
+    result.creates.map(_._1.code) shouldBe List("patient_safety")
+    result.rows.head.code shouldBe "patient_safety"
+    result.rows.head.codeSource shouldBe Some("generated")
+    result.summary("codesGenerated") shouldBe 1
+    result.summary("matchedByName") shouldBe 0
+  }
+
+  it should "update, not copy-and-retire, an existing term when a blank-code row carries its name" in {
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Patient Safety", "", description = "new")), active, Set("competency"))
+    result.valid shouldBe true
+    result.creates shouldBe empty
+    result.updates.map(_._1.identifier) shouldBe List("fw1_competency_ps1")
+    result.retireIdentifiers shouldBe empty
+    result.rows.head.codeSource shouldBe Some("matchedByName")
+    result.summary("matchedByName") shouldBe 1
+  }
+
+  it should "only create the new rows when the original code-less sheet is uploaded again with one row added" in {
+    val firstUpload = List(
+      sheetRow(0, "competency", "Patient Safety", ""),
+      sheetRow(1, "skill", "Hand Hygiene", "", assoc = List("competency:Patient Safety")))
+    val first = TermSheetClassifier.classifyAndValidate("fw1", firstUpload, Nil, Set("competency", "skill"))
+    first.valid shouldBe true
+    // What the first commit leaves in the graph.
+    val cid = TaxonomyUtil.generateIdentifier("fw1", "competency")
+    val sid = TaxonomyUtil.generateIdentifier("fw1", "skill")
+    val active = List(
+      activeTerm(TaxonomyUtil.generateIdentifier(cid, "patient_safety"), "competency", "patient_safety", "Patient Safety"),
+      TermSheetClassifier.ActiveTerm(TaxonomyUtil.generateIdentifier(sid, "hand_hygiene"), "skill", "hand_hygiene", "Hand Hygiene", "", "Live",
+        associations = List(TaxonomyUtil.generateIdentifier(cid, "patient_safety"))))
+
+    val second = TermSheetClassifier.classifyAndValidate("fw1",
+      firstUpload :+ sheetRow(2, "skill", "Wound Care", "", assoc = List("competency:Patient Safety")), active, Set("competency", "skill"))
+    second.valid shouldBe true
+    second.creates.map(_._1.code) shouldBe List("wound_care")
+    // Matched by name and nothing about them changed, so they are neither written nor counted as updates.
+    second.updates shouldBe empty
+    second.summary("toUpdate") shouldBe 0
+    second.summary("unchanged") shouldBe 2
+    second.retireIdentifiers shouldBe empty
+  }
+
+  it should "update by name when a downloaded row's code was cleared but its name left as is" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "Infection Control"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Infection Control", "")), active, Set("competency"))
+    result.rows.head.code shouldBe "cm1"
+    result.rows.head.rowType shouldBe "unchanged"
+    result.creates shouldBe empty
+    result.retireIdentifiers shouldBe empty
+  }
+
+  it should "flag ERR_AMBIGUOUS_NAME when a blank-code row's name matches two existing terms" in {
+    val active = List(activeTerm("fw1_competency_a", "competency", "a", "Same"), activeTerm("fw1_competency_b", "competency", "b", "Same"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Same", "")), active, Set("competency"))
+    result.valid shouldBe false
+    result.rows.head.errCode shouldBe Some("ERR_AMBIGUOUS_NAME")
+  }
+
+  it should "flag ERR_DUPLICATE_NAME on both rows when two rows in one category share a name, with or without codes" in {
+    val codeless = List(sheetRow(0, "skill", "Documentation", ""), sheetRow(1, "skill", " documentation ", ""))
+    val typed = List(sheetRow(0, "skill", "Documentation", "d1"), sheetRow(1, "skill", "Documentation", "d2"))
+    val mixed = List(sheetRow(0, "skill", "Documentation", "d1"), sheetRow(1, "skill", "Documentation", ""))
+    Seq(codeless, typed, mixed).foreach { rows =>
+      val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("skill"))
+      result.valid shouldBe false
+      result.rows.map(_.errCode) shouldBe List(Some("ERR_DUPLICATE_NAME"), Some("ERR_DUPLICATE_NAME"))
+    }
+  }
+
+  it should "allow the same name in two different categories" in {
+    val rows = List(sheetRow(0, "competency", "Documentation", "", assoc = List("skill:Documentation")), sheetRow(1, "skill", "Documentation", ""))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency", "skill"))
+    result.valid shouldBe true
+    result.creates should have size 2
+  }
+
+  it should "link a category:Name token to a sheet row by its name" in {
+    val rows = List(sheetRow(0, "competency", "Patient Safety", ""), sheetRow(1, "skill", "Hand Hygiene", "", assoc = List("competency:patient  safety")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency", "skill"))
+    result.valid shouldBe true
+    val psId = TaxonomyUtil.generateIdentifier(TaxonomyUtil.generateIdentifier("fw1", "competency"), "patient_safety")
+    result.creates.find(_._1.name == "Hand Hygiene").get._2 shouldBe List(psId)
+  }
+
+  it should "link a category:Name token to an existing term in a category the sheet doesn't touch" in {
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val rows = List(sheetRow(0, "skill", "Hand Hygiene", "", assoc = List("competency:Patient Safety")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.valid shouldBe true
+    result.creates.head._2 shouldBe List("fw1_competency_ps1")
+  }
+
+  it should "find an updated term by its new name in the sheet, not its stored one" in {
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Old Name"))
+    val rows = List(sheetRow(0, "competency", "New Name", "ps1"), sheetRow(1, "skill", "Hand Hygiene", "", assoc = List("competency:New Name")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.valid shouldBe true
+    result.creates.head._2 shouldBe List("fw1_competency_ps1")
+  }
+
+  it should "prefer a code match over a name match for the same token" in {
+    // Token competency:alpha is cm2's code and also cm1's name: the code wins.
+    val rows = List(sheetRow(0, "competency", "alpha", "cm1"), sheetRow(1, "competency", "Beta", "alpha"),
+      sheetRow(2, "skill", "S", "", assoc = List("competency:alpha")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency", "skill"))
+    result.valid shouldBe true
+    val alphaCodeId = TaxonomyUtil.generateIdentifier(TaxonomyUtil.generateIdentifier("fw1", "competency"), "alpha")
+    result.creates.find(_._1.name == "S").get._2 shouldBe List(alphaCodeId)
+  }
+
+  it should "flag ERR_AMBIGUOUS_ASSOCIATION when a name token matches two terms" in {
+    // Two existing terms share a name in an untouched category, so the name can't pick one.
+    val active = List(activeTerm("fw1_competency_a", "competency", "a", "Same"), activeTerm("fw1_competency_b", "competency", "b", "Same"))
+    val rows = List(sheetRow(0, "skill", "S", "", assoc = List("competency:Same")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.head.errCode shouldBe Some("ERR_AMBIGUOUS_ASSOCIATION")
+  }
+
+  it should "flag ERR_SELF_ASSOCIATION when a row links to itself by name" in {
+    val rows = List(sheetRow(0, "competency", "Patient Safety", "", assoc = List("competency:Patient Safety")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency"))
+    result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
+  }
+
+  it should "flag ERR_SELF_ASSOCIATION when a name-matched row links to its own existing code" in {
+    // The row has no code, so the reader can't see the self-link; it gets ps1 by name and then points at ps1.
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val rows = List(sheetRow(0, "competency", "Patient Safety", "", assoc = List("competency:ps1")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
+    result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
+    result.valid shouldBe false
+    result.updates shouldBe empty
+  }
+
+  it should "flag ERR_SELF_ASSOCIATION when a row links to the code generated for it" in {
+    val rows = List(sheetRow(0, "competency", "Patient Safety", "", assoc = List("competency:patient_safety")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency"))
+    result.rows.head.code shouldBe "patient_safety"
+    result.rows.head.errCode shouldBe Some("ERR_SELF_ASSOCIATION")
+    result.creates shouldBe empty
+  }
+
+  it should "still link a blank-code row to another term by that term's code" in {
+    val active = List(activeTerm("fw1_competency_ps1", "competency", "ps1", "Patient Safety"))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Safety", ""),
+      sheetRow(1, "skill", "Hand Hygiene", "", assoc = List("competency:ps1")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.errCode) shouldBe empty
+    result.creates.map { case (row, ids) => row.name -> ids } shouldBe List("Hand Hygiene" -> List("fw1_competency_ps1"))
+  }
+
+  it should "flag ERR_DANGLING_ASSOCIATION when a token matches neither a code nor a name" in {
+    val rows = List(sheetRow(0, "skill", "S", "", assoc = List("competency:Nothing Here")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency", "skill"))
+    result.rows.head.errCode shouldBe Some("ERR_DANGLING_ASSOCIATION")
+  }
+
+  it should "give validate and commit the same codes for the same sheet and graph state" in {
+    val rows = List(sheetRow(0, "skill", "Hand Hygiene", ""), sheetRow(1, "skill", "Wound Care", ""))
+    val active = List(activeTerm("fw1_skill_hand_hygiene", "skill", "hand_hygiene", "Something Else"))
+    val a = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("skill"), Set("skill" -> "wound_care"))
+    val b = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("skill"), Set("skill" -> "wound_care"))
+    a.creates.map(_._1.code) shouldBe List("hand_hygiene_2", "wound_care_2")
+    b.creates.map(_._1.code) shouldBe a.creates.map(_._1.code)
+  }
+
+  it should "count a matched row as unchanged, not an update, when its name, description and links are all the same" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "CM1", description = "d"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "CM1", "cm1", description = "d")), active, Set("competency"))
+    result.valid shouldBe true
+    result.updates shouldBe empty
+    result.summary("toUpdate") shouldBe 0
+    result.summary("unchanged") shouldBe 1
+    result.rows.head.rowType shouldBe "unchanged"
+  }
+
+  it should "count a matched row as an update when only its links change" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "CM1"), activeTerm("fw1_competency_cm2", "competency", "cm2", "CM2"))
+    val rows = List(sheetRow(0, "competency", "CM1", "cm1", assoc = List("competency:cm2")), sheetRow(1, "competency", "CM2", "cm2"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
+    result.updates.map(_._1.code) shouldBe List("cm1")
+    result.summary("toUpdate") shouldBe 1
+    result.summary("unchanged") shouldBe 1
+  }
+
+  "TermSheetClassifier.buildValidateResponse" should "list every row that adds or changes something, with its name, and leave clean unchanged rows out" in {
+    val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "Same"), activeTerm("fw1_competency_cm2", "competency", "cm2", "Old"))
+    val rows = List(sheetRow(0, "competency", "Same", "cm1"), sheetRow(1, "competency", "Renamed", "cm2"),
+      sheetRow(2, "competency", "Patient Safety", "", assoc = List("competency:cm1")))
+    val response = TermSheetClassifier.buildValidateResponse(TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency")))
+    val out = response.getResult.get("rows").asInstanceOf[util.List[util.Map[String, AnyRef]]].asScala
+    out.map(r => r.get("name") -> r.get("rowType")).toSet shouldBe Set("Renamed" -> "update", "Patient Safety" -> "create")
+    response.getResult.get("summary").asInstanceOf[util.Map[String, AnyRef]].get("unchanged") shouldBe 1
   }
 
   it should "flag ERR_DUPLICATE_CODE on the second occurrence of an in-sheet (category,code) duplicate, leaving the first clean" in {
@@ -372,9 +574,10 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
       sheetRow(1, "skill", "SK1", "sk1")
     )
     val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
-    val update = result.planUpdates.find(u => u.category == "competency" && u.code == "cm1").get
-    update.changes.associationsAdded shouldBe empty
-    update.changes.associationsRemoved shouldBe empty
+    // Nothing changed, so the row is counted as unchanged and left out of the update plan entirely.
+    result.planUpdates.find(u => u.category == "competency" && u.code == "cm1") shouldBe None
+    result.summary("unchanged") shouldBe 2
+    result.summary("toUpdate") shouldBe 0
   }
 
   it should "count a Review-status match under toUpdateDraft, not toUpdateLive, so toUpdateLive+toUpdateDraft never undercounts toUpdate" in {
@@ -402,6 +605,77 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     val rows = List(sheetRow(0, "competency", "Infection Control", "cm1b", description = "a completely different description"))
     val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
     result.rows.head.warnings.map(_.code) should not contain "WARN_POSSIBLE_UNINTENDED_CODE_CHANGE"
+  }
+
+  it should "warn WARN_POSSIBLE_RENAME when one new term and one retiring term sit in the same level under the same parents" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "skill", "Pain Evaluation", "", assoc = List("competency:Patient Assessment")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.retireIdentifiers shouldBe List("fw1_skill_pain")
+    val warning = result.rows.find(_.name == "Pain Evaluation").get.warnings.find(_.code == "WARN_POSSIBLE_RENAME")
+    warning.map(_.msg).get should include("Pain Assessment")
+    result.valid shouldBe true
+  }
+
+  it should "NOT warn WARN_POSSIBLE_RENAME when two new terms share the place of the one retiring term" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "skill", "Pain Evaluation", "", assoc = List("competency:Patient Assessment")),
+      sheetRow(2, "skill", "Pain Scoring", "", assoc = List("competency:Patient Assessment")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.warnings).map(_.code) should not contain "WARN_POSSIBLE_RENAME"
+  }
+
+  it should "NOT warn WARN_POSSIBLE_RENAME when the new term sits under a different parent from the retiring one" in {
+    val active = List(
+      activeTerm("fw1_competency_pa", "competency", "pa", "Patient Assessment"),
+      activeTerm("fw1_competency_ic", "competency", "ic", "Infection Control"),
+      activeTerm("fw1_skill_pain", "skill", "pain_assessment", "Pain Assessment").copy(associations = List("fw1_competency_pa")))
+    val rows = List(
+      sheetRow(0, "competency", "Patient Assessment", ""),
+      sheetRow(1, "competency", "Infection Control", ""),
+      sheetRow(2, "skill", "Using PPE", "", assoc = List("competency:Infection Control")))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.rows.flatMap(_.warnings).map(_.code) should not contain "WARN_POSSIBLE_RENAME"
+  }
+
+  it should "build a download with no Code column and link parents by name" in {
+    val area = activeTerm("fw1_area_ce", "competencyarea", "communication_ethics", "Communication & Ethics")
+    val comp = activeTerm("fw1_competency_pc", "competency", "patient_communication", "Patient Communication").copy(associations = List("fw1_area_ce"))
+    TermSheetClassifier.buildDownloadRows(List(comp, area), Set("competencyarea", "competency")) shouldBe List(
+      List("competency", "Patient Communication", "competencyarea:Communication & Ethics", ""),
+      List("competencyarea", "Communication & Ethics", "", ""))
+  }
+
+  it should "build a download that links by code where a name can't stand in: shared by two terms in the level, or holding ',' or ':'" in {
+    val dupA = activeTerm("fw1_competency_a", "competency", "basics", "Basics")
+    val dupB = activeTerm("fw1_competency_b", "competency", "basics_2", "Basics")
+    val comma = activeTerm("fw1_competency_c", "competency", "safety_quality", "Safety, Quality")
+    val colon = activeTerm("fw1_competency_d", "competency", "care_part_1", "Care: Part 1")
+    val skill = activeTerm("fw1_skill_s", "skill", "s", "S").copy(associations = List("fw1_competency_a", "fw1_competency_c", "fw1_competency_d"))
+    val rows = TermSheetClassifier.buildDownloadRows(List(dupA, dupB, comma, colon, skill), Set("competency", "skill"))
+    rows.find(_(0) == "skill").get(2) shouldBe "competency:basics,competency:safety_quality,competency:care_part_1"
+  }
+
+  it should "read a downloaded sheet as unchanged when it is uploaded again untouched" in {
+    val area = activeTerm("fw1_area_ce", "competencyarea", "communication_ethics", "Communication & Ethics")
+    val comp = activeTerm("fw1_competency_pc", "competency", "patient_communication", "Patient Communication").copy(associations = List("fw1_area_ce"))
+    val rows = TermSheetClassifier.buildDownloadRows(List(area, comp), Set("competencyarea", "competency")).zipWithIndex.map {
+      case (cols, i) => sheetRow(i, cols(0), cols(1), "", assoc = cols(2).split(",").filter(_.nonEmpty).toList, description = cols(3))
+    }
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, List(area, comp), Set("competencyarea", "competency"))
+    result.valid shouldBe true
+    result.summary("unchanged") shouldBe 2
+    result.summary("toCreate") shouldBe 0
+    result.summary("toUpdate") shouldBe 0
+    result.summary("toRetire") shouldBe 0
   }
 
   it should "flag ERR_DUPLICATE_CODE for a create row whose (Category, Code) matches a previously-retired term's key, fed in via fetchRetiredTermKeys" in {
@@ -462,8 +736,8 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     rows.get(1).get("termStatus") shouldBe "Live"
   }
 
-  it should "drop a clean row with no error and no warning entirely" in {
-    val cleanRow = TermSheetClassifier.RowOutcome(0, "update", "competency", "cm1", "OK")
+  it should "drop a clean unchanged row with no error and no warning entirely" in {
+    val cleanRow = TermSheetClassifier.RowOutcome(0, "unchanged", "competency", "cm1", "OK")
     val result = TermSheetClassifier.ClassificationResult(valid = true, Map("errors" -> 0, "warnings" -> 0), Nil, Nil, Nil,
       List(cleanRow), Nil, Nil, Nil)
     val response = TermSheetClassifier.buildCommitSuccessResponse(result)
@@ -485,6 +759,32 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
 
     val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
     result.map(_.identifier) shouldBe List("fw1_competency_cm1")
+  }
+
+  it should "return a stored name with '&' as plain text, as the sanitizer saved it" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val stored = org.sunbird.common.HtmlSanitizer.sanitizeStrict("Communication & Ethics")
+    val node = termNodeWithCategory("fw1_competencyarea_ce", "competencyarea", "ce", stored, "Live")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(node)))
+
+    val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competencyarea")), 10.seconds)
+    result.map(_.name) shouldBe List("Communication & Ethics")
+  }
+
+  it should "count a re-uploaded row with '&', quotes and '+' in its name as unchanged" in {
+    val name = "Communication & Ethics: Tom's \"C++\""
+    val description = "Talk & listen"
+    val sanitize = org.sunbird.common.HtmlSanitizer.sanitizeStrict _
+    val active = List(TermSheetClassifier.ActiveTerm("fw1_competencyarea_ce", "competencyarea", "ce",
+      sanitize(name), sanitize(description), "Live"))
+    val rows = List(sheetRow(0, "competencyarea", name, "", description = description))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competencyarea"))
+    result.summary("unchanged") shouldBe 1
+    result.summary("toUpdate") shouldBe 0
+    result.summary("toCreate") shouldBe 0
+    result.summary("toRetire") shouldBe 0
   }
 
   it should "make no query and return an empty list when no categories are given" in {
@@ -599,7 +899,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     var printer: CSVPrinter = null
     try {
       printer = new CSVPrinter(out, CSVFormat.DEFAULT)
-      printer.printRecord(TermSheetReader.REQUIRED_HEADERS.asJava)
+      printer.printRecord(TermSheetReader.HEADERS.asJava)
       rows.foreach(values => printer.printRecord(values.asJava))
     } finally {
       if (printer != null) printer.close() else out.close()
@@ -779,10 +1079,10 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     summary.get("updated") shouldBe 1
     summary.get("retired") shouldBe 1
     val rows = response.getResult.get("rows").asInstanceOf[util.List[util.Map[String, AnyRef]]]
-    // cm3 is a clean create with no associations that no other row references, so it carries the
-    // documented WARN_ORPHAN_TERM; buildCommitSuccessResponse only surfaces rows that have warnings.
-    rows.size shouldBe 1
-    rows.get(0).get("code") shouldBe "cm3"
+    // Both rows change something (cm1 is renamed, cm3 is new), so both are listed; cm3 also carries WARN_ORPHAN_TERM.
+    rows.size shouldBe 2
+    rows.asScala.map(_.get("code")).toSet shouldBe Set("cm1", "cm3")
+    rows.asScala.find(_.get("code") == "cm3").get.get("warnings") should not be null
     // Phase ordering: every "create" precedes every "associate" (2 -- one for the fresh cm3, one
     // for cm1's own metadata/association patch), which precede the single "retire" bulkUpdate.
     order.count(_ == "create") shouldBe 1
@@ -858,9 +1158,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     response.getResult.get("ttl") shouldBe "86400"
 
     records.head.asScala.toList shouldBe TermSheetReader.REQUIRED_HEADERS
-    val dataRow = records(1).asScala.toList
-    dataRow(0) shouldBe "competency"
-    dataRow(2) shouldBe "cm1"
+    records(1).asScala.toList shouldBe List("competency", "CM1", "", "")
   }
 
   it should "upload a .csv with one placeholder row per attached category (Category filled in, everything else blank) when the framework has zero terms" in {
@@ -890,8 +1188,8 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
 
     records.head.asScala.toList shouldBe TermSheetReader.REQUIRED_HEADERS
     records.tail.map(_.asScala.toList) shouldBe List(
-      List("competency", "", "", "", ""),
-      List("skill", "", "", "", "")
+      List("competency", "", "", ""),
+      List("skill", "", "", "")
     )
   }
 }

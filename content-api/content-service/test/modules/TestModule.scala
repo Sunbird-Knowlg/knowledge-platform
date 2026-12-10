@@ -22,6 +22,7 @@ class TestModule extends AbstractModule with PekkoGuiceSupport {
         bindActor[TestActor](ActorNames.EVENT_ACTOR)
         bindActor[TestActor](ActorNames.OBJECT_ACTOR)
         bindActor[TestActor](ActorNames.COLLECTION_CSV_ACTOR)
+        bindActor[TestActor](ActorNames.ENRICHMENT_OBJECT_ACTOR)
         println("Test Module is initialized...")
     }
 }

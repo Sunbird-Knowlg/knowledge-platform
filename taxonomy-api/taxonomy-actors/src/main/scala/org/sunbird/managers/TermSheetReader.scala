@@ -30,7 +30,14 @@ import scala.util.control.Breaks.{break, breakable}
  */
 object TermSheetReader {
 
-  val REQUIRED_HEADERS: List[String] = List("Category", "Name", "Code", "Associated Terms", "Description")
+  /** Every column a sheet may have, in order. */
+  val HEADERS: List[String] = List("Category", "Name", "Code", "Associated Terms", "Description")
+  private val CODE_HEADER = "Code"
+  /**
+   * Code is optional: a sheet without the column reads as if every Code cell were blank (see
+   * TermCodeGenerator). The download writes these columns only, so admins work in names.
+   */
+  val REQUIRED_HEADERS: List[String] = HEADERS.filterNot(_ == CODE_HEADER)
 
   case class RowIssue(code: String, msg: String, token: Option[String] = None)
 
@@ -42,7 +49,9 @@ object TermSheetReader {
     description: String,
     associatedTermsRaw: List[String],
     rowErrors: List[RowIssue],
-    rowWarnings: List[RowIssue]
+    rowWarnings: List[RowIssue],
+    // None when the admin typed the code; otherwise how TermCodeGenerator filled it in.
+    codeSource: Option[String] = None
   )
 
   sealed trait ParseOutcome
@@ -137,23 +146,23 @@ object TermSheetReader {
       if (missing.nonEmpty)
         ParseFailure("ERR_MISSING_HEADER", s"missing header: ${missing.mkString(", ")}")
       else {
-        val catIdx = headerMap(REQUIRED_HEADERS(0).toLowerCase(Locale.ROOT))
-        val nameIdx = headerMap(REQUIRED_HEADERS(1).toLowerCase(Locale.ROOT))
-        val codeIdx = headerMap(REQUIRED_HEADERS(2).toLowerCase(Locale.ROOT))
-        val assocIdx = headerMap(REQUIRED_HEADERS(3).toLowerCase(Locale.ROOT))
-        val descIdx = headerMap(REQUIRED_HEADERS(4).toLowerCase(Locale.ROOT))
+        val catIdx = headerMap(HEADERS(0).toLowerCase(Locale.ROOT))
+        val nameIdx = headerMap(HEADERS(1).toLowerCase(Locale.ROOT))
+        val codeIdx = headerMap.getOrElse(CODE_HEADER.toLowerCase(Locale.ROOT), -1)
+        val assocIdx = headerMap(HEADERS(3).toLowerCase(Locale.ROOT))
+        val descIdx = headerMap(HEADERS(4).toLowerCase(Locale.ROOT))
         readRows(records, headerIdx, catIdx, nameIdx, codeIdx, assocIdx, descIdx)
       }
     }
   }
 
   private def fieldText(record: CSVRecord, idx: Int): String =
-    if (idx < record.size()) unicodeTrim(record.get(idx)) else ""
+    if (idx >= 0 && idx < record.size()) unicodeTrim(record.get(idx)) else ""
 
-  private def isHeaderRepeat(category: String, name: String, code: String, assoc: String, description: String): Boolean =
-    category.equalsIgnoreCase(REQUIRED_HEADERS.head) && name.equalsIgnoreCase(REQUIRED_HEADERS(1)) &&
-      code.equalsIgnoreCase(REQUIRED_HEADERS(2)) && assoc.equalsIgnoreCase(REQUIRED_HEADERS(3)) &&
-      description.equalsIgnoreCase(REQUIRED_HEADERS(4))
+  private def isHeaderRepeat(category: String, name: String, code: String, assoc: String, description: String, hasCode: Boolean): Boolean =
+    category.equalsIgnoreCase(HEADERS.head) && name.equalsIgnoreCase(HEADERS(1)) &&
+      (!hasCode || code.equalsIgnoreCase(HEADERS(2))) && assoc.equalsIgnoreCase(HEADERS(3)) &&
+      description.equalsIgnoreCase(HEADERS(4))
 
   private def parseAssociations(raw: String, category: String, code: String): (List[String], List[RowIssue]) = {
     val tokens = raw.split(",", -1).map(unicodeTrim).filter(_.nonEmpty)
@@ -165,7 +174,7 @@ object TermSheetReader {
       val left = if (colonIdx >= 0) unicodeTrim(token.substring(0, colonIdx)) else ""
       val right = if (colonIdx >= 0) unicodeTrim(token.substring(colonIdx + 1)) else ""
       if (colonIdx < 0 || colonIdx != lastColonIdx || left.isEmpty || right.isEmpty)
-        errors += RowIssue("ERR_MALFORMED_ASSOCIATION", s"'$token' is not in 'category:code' format.", Some(token))
+        errors += RowIssue("ERR_MALFORMED_ASSOCIATION", s"'$token' is not in 'category:code' or 'category:Name' format.", Some(token))
       else if (left.equalsIgnoreCase(category) && right.equalsIgnoreCase(code))
         errors += RowIssue("ERR_SELF_ASSOCIATION", s"Term '$category:$code' cannot associate with itself.", Some(token))
       else
@@ -192,7 +201,7 @@ object TermSheetReader {
 
         if (category.isEmpty && name.isEmpty && code.isEmpty && assocRaw.isEmpty && description.isEmpty) {
           // blank row: skip silently, uncounted
-        } else if (isHeaderRepeat(category, name, code, assocRaw, description)) {
+        } else if (isHeaderRepeat(category, name, code, assocRaw, description, codeIdx >= 0)) {
           skippedHeaderBuf += r //
         } else {
           val (assocList, assocErrors) = parseAssociations(assocRaw, category, code)
