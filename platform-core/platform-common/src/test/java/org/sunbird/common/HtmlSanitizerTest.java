@@ -109,6 +109,58 @@ public class HtmlSanitizerTest {
         Assert.assertFalse(result.contains("steal"));
     }
 
+    // Plain text must be stored as typed, not HTML-encoded (& -> &amp; etc.).
+
+    @Test
+    public void testSanitizeStrictDoesNotEncodeSpecialChars() {
+        Assert.assertEquals("Tom & Jerry's \"Notes\"", HtmlSanitizer.sanitizeStrict("Tom & Jerry's \"Notes\""));
+        Assert.assertEquals("C++ = 2@x", HtmlSanitizer.sanitizeStrict("C++ = 2@x"));
+        Assert.assertEquals("a < b", HtmlSanitizer.sanitizeStrict("a < b"));
+    }
+
+    @Test
+    public void testSanitizeStrictKeepsUrlQueryStringIntact() {
+        String url = "https://cdn.example.com/video.mp4?a=1&b=2";
+        Assert.assertEquals(url, HtmlSanitizer.sanitizeStrict(url));
+    }
+
+    @Test
+    public void testSanitizeStrictDecodesPreviouslyEncodedValue() {
+        // Values saved before this fix are stored encoded; re-saving them yields plain text.
+        Assert.assertEquals("Communication & Ethics", HtmlSanitizer.sanitizeStrict("Communication &amp; Ethics"));
+    }
+
+    @Test
+    public void testSanitizeStrictIsIdempotent() {
+        String once = HtmlSanitizer.sanitizeStrict("Tom & Jerry <b>x</b>");
+        Assert.assertEquals(once, HtmlSanitizer.sanitizeStrict(once));
+    }
+
+    @Test
+    public void testSanitizeStrictStripsEntityEncodedScript() {
+        String result = HtmlSanitizer.sanitizeStrict("&lt;script&gt;alert(1)&lt;/script&gt;Hi");
+        Assert.assertEquals("Hi", result);
+    }
+
+    @Test
+    public void testSanitizeStrictStripsEntityEncodedImgOnerror() {
+        String result = HtmlSanitizer.sanitizeStrict("&lt;img src=x onerror=alert(1)&gt;Name");
+        Assert.assertFalse(result.contains("<img"));
+        Assert.assertFalse(result.contains("onerror"));
+        Assert.assertEquals("Name", result);
+    }
+
+    @Test
+    public void testSanitizeMapStoresPlainTextForPlainFieldsAndHtmlForRichText() {
+        Map<String, Object> data = new HashMap<>();
+        data.put("name", "Communication & Ethics");
+        data.put("body", "<p>Tom &amp; Jerry</p>");
+        HtmlSanitizer.sanitizeMap(data);
+        Assert.assertEquals("Communication & Ethics", data.get("name"));
+        // Rich-text fields are HTML, so entities stay encoded there.
+        Assert.assertEquals("<p>Tom &amp; Jerry</p>", data.get("body"));
+    }
+
     // === sanitizeRichText tests ===
 
     @Test

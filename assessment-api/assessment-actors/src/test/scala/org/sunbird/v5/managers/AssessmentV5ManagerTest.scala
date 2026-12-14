@@ -308,35 +308,44 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
 
   // ─── getAnswer: single cardinality ─────────────────────────────────────────
 
-  "getAnswer" should "return HTML with escaped label for single cardinality" in {
+  // Option labels are rich-text HTML, so getAnswer sanitizes them (keeps safe markup, drops scripts
+  // and event handlers) instead of escaping them into visible text.
+
+  "getAnswer" should "return HTML wrapping a plain label for single cardinality" in {
     val data = buildSingleCardinalityData("Paris")
     val result = AssessmentV5Manager.getAnswer(data)
     result should include("<div class=\"anwser-container\">")
     result should include("Paris")
   }
 
-  it should "escape script tag in single cardinality label" in {
-    val data = buildSingleCardinalityData("<script>alert('xss')</script>")
+  it should "keep an HTML label as markup, not escaped text" in {
+    val data = buildSingleCardinalityData("<p>Wheat</p>")
     val result = AssessmentV5Manager.getAnswer(data)
-    result should not include "<script>"
-    result should include("&lt;script&gt;")
+    result shouldBe "<div class=\"anwser-container\"><div class=\"anwser-body\"><p>Wheat</p></div></div>"
+    result should not include "&lt;p&gt;"
   }
 
-  it should "escape img onerror XSS payload in single cardinality label" in {
+  it should "remove a script tag from a single cardinality label" in {
+    val data = buildSingleCardinalityData("<script>alert('xss')</script>Paris")
+    val result = AssessmentV5Manager.getAnswer(data)
+    result should not include "<script"
+    result should not include "alert"
+    result should include("Paris")
+  }
+
+  it should "remove the onerror handler from an img label" in {
     val data = buildSingleCardinalityData("<img src=x onerror=\"steal(document.cookie)\">")
     val result = AssessmentV5Manager.getAnswer(data)
-    result should not include "<img"
-    result should include("&lt;img")
-    result should not include "onerror=\"steal"
-    result should include("&quot;")
+    result should not include "onerror"
+    result should not include "steal"
   }
 
-  it should "escape nested XSS with event handler in single cardinality label" in {
+  it should "remove an event handler but keep the label text" in {
     val data = buildSingleCardinalityData("<div onmouseover=\"alert(document.cookie)\">hover</div>")
     val result = AssessmentV5Manager.getAnswer(data)
-    // Raw div tag must be escaped so onmouseover can't execute
-    result should not include "<div onmouseover"
-    result should include("&lt;div")
+    result should not include "onmouseover"
+    result should not include "alert"
+    result should include("hover")
   }
 
   it should "preserve plain text label in single cardinality" in {
@@ -346,24 +355,39 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
     result should include("<div class=\"anwser-body\">")
   }
 
-  it should "escape ampersand in single cardinality label" in {
+  it should "HTML-encode a bare ampersand in the label (the answer is HTML)" in {
     val data = buildSingleCardinalityData("Tom & Jerry")
     val result = AssessmentV5Manager.getAnswer(data)
     result should include("Tom &amp; Jerry")
   }
 
+  it should "not double-encode an ampersand already encoded in an HTML label" in {
+    val data = buildSingleCardinalityData("<p>Tom &amp; Jerry</p>")
+    val result = AssessmentV5Manager.getAnswer(data)
+    result should include("<p>Tom &amp; Jerry</p>")
+    result should not include "&amp;amp;"
+  }
+
   // ─── getAnswer: multiple cardinality ───────────────────────────────────────
 
-  it should "escape XSS payloads in multiple cardinality labels" in {
+  it should "keep HTML labels as markup for multiple cardinality" in {
+    val data = buildMultipleCardinalityData(List("<p>Wheat</p>", "<p>Rice</p>"), List(0, 1))
+    val result = AssessmentV5Manager.getAnswer(data)
+    result should include("<div class=\"anwser-body\"><p>Wheat</p></div>")
+    result should include("<div class=\"anwser-body\"><p>Rice</p></div>")
+  }
+
+  it should "remove XSS payloads from multiple cardinality labels" in {
     val data = buildMultipleCardinalityData(
       List("<script>evil()</script>Option A", "<img src=x onerror=alert(1)>Option B"),
       List(0, 1)
     )
     val result = AssessmentV5Manager.getAnswer(data)
-    result should not include "<script>"
-    result should not include "<img"
-    result should include("&lt;script&gt;")
-    result should include("&lt;img")
+    result should not include "<script"
+    result should not include "evil"
+    result should not include "onerror"
+    result should include("Option A")
+    result should include("Option B")
   }
 
   it should "return correct HTML structure for multiple cardinality" in {
@@ -379,16 +403,17 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
     result.split("anwser-body").length should be(3) // 2 occurrences = 3 splits
   }
 
-  it should "escape only correct answers in multiple cardinality" in {
+  it should "include only correct answers, sanitized, in multiple cardinality" in {
     val data = buildMultipleCardinalityData(
-      List("<script>xss</script>Right", "Wrong", "<img src=x>Also Right"),
+      List("<script>xss</script>Right", "Wrong", "<img src=x onerror=alert(1)>Also Right"),
       List(0, 2)
     )
     val result = AssessmentV5Manager.getAnswer(data)
-    result should not include "<script>"
-    result should include("&lt;script&gt;")
+    result should not include "<script"
+    result should not include "onerror"
     result should not include "Wrong" // Wrong is value=1, not in correctResponse
-    result should include("&lt;img")
+    result should include("Right")
+    result should include("Also Right")
   }
 
   // ─── getAnswer: subjective question bypass ─────────────────────────────────
@@ -414,12 +439,9 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
     val payload = "<img src=x onerror=\"document.title='XSS-VULN-02: '+document.cookie\">"
     val data = buildSingleCardinalityData(payload)
     val result = AssessmentV5Manager.getAnswer(data)
-    // Raw HTML tags must be escaped — browser will render as text, not execute
-    result should not include "<img"
-    result should include("&lt;img")
-    // onerror attribute must be escaped so it can't execute
-    result should not include "onerror=\"document"
-    result should include("onerror=&quot;")
+    // The handler is dropped entirely, so nothing can execute
+    result should not include "onerror"
+    result should not include "document.cookie"
   }
 
   it should "prevent JWT theft XSS payload" in {
@@ -428,12 +450,48 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
       "document.body.appendChild(d)\">"
     val data = buildSingleCardinalityData(payload)
     val result = AssessmentV5Manager.getAnswer(data)
-    // Raw HTML tags must be escaped — browser will render as text, not execute
-    result should not include "<img"
-    result should include("&lt;img")
-    // Quotes must be escaped so onerror handler can't execute
-    result should not include "onerror=\"var"
-    result should include("onerror=&quot;")
+    result should not include "onerror"
+    result should not include "localStorage"
+    result should not include "document.cookie"
+  }
+
+  // ─── getSolutionString ─────────────────────────────────────────────────────
+
+  private def videoSolution(src: String, thumbnail: String): String = {
+    val media = mkList(mkMap("id" -> "vid1", "src" -> src, "thumbnail" -> thumbnail))
+    AssessmentV5Manager.getSolutionString(mkMap("type" -> "video", "value" -> "vid1"), media)
+  }
+
+  "getSolutionString" should "build a video tag from the media src and thumbnail" in {
+    val result = videoSolution("https://cdn.example.com/v.mp4", "https://cdn.example.com/t.png")
+    result should include("src=\"https://cdn.example.com/v.mp4\"")
+    result should include("poster=\"https://cdn.example.com/t.png\"")
+    result should include("data-asset-variable=\"vid1\"")
+  }
+
+  it should "escape a quote in media src so it cannot break out of the attribute" in {
+    val result = videoSolution("x\" onerror=\"alert(1)", "t.png")
+    result should not include "\" onerror=\"alert"
+    result should include("x&quot; onerror=&quot;alert(1)")
+  }
+
+  it should "escape a quote in the thumbnail so it cannot break out of the poster attribute" in {
+    val result = videoSolution("v.mp4", "t.png\"><script>alert(1)</script>")
+    result should not include "<script>"
+    result should include("t.png&quot;&gt;&lt;script&gt;")
+  }
+
+  it should "keep a URL query string usable (& is attribute-escaped, not altered)" in {
+    val result = videoSolution("https://cdn.example.com/v.mp4?a=1&b=2", "t.png")
+    result should include("src=\"https://cdn.example.com/v.mp4?a=1&amp;b=2\"")
+  }
+
+  it should "return the value as-is for an html solution" in {
+    AssessmentV5Manager.getSolutionString(mkMap("type" -> "html", "value" -> "<p>Because</p>"), mkList()) shouldBe "<p>Because</p>"
+  }
+
+  it should "return an empty string for an empty solution" in {
+    AssessmentV5Manager.getSolutionString(mkMap(), mkList()) shouldBe ""
   }
 
   // ─── getValidatedNodeForUpdateComment ──────────────────────────────────────

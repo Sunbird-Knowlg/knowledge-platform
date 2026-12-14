@@ -1,6 +1,7 @@
 package org.sunbird.common;
 
 import org.apache.commons.lang3.StringUtils;
+import org.owasp.html.Encoding;
 import org.owasp.html.HtmlPolicyBuilder;
 import org.owasp.html.PolicyFactory;
 import org.sunbird.common.Platform;
@@ -52,9 +53,24 @@ public class HtmlSanitizer {
     private static final Pattern TIMESTAMP_PATTERN = Pattern.compile(
             "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{4})$");
 
+    /**
+     * Sanitizes a plain-text value: strips all markup and returns plain text.
+     *
+     * <p>OWASP's {@code sanitize()} returns an HTML fragment, so it entity-encodes what is left
+     * ({@code &} becomes {@code &amp;}, {@code '} becomes {@code &#39;}, ...). Plain-text fields are not
+     * HTML, so storing that encoding corrupts the value for every non-HTML reader (CSV, comparisons,
+     * search, URLs). Output encoding belongs to whatever renders the value as HTML.
+     *
+     * <p>The input is decoded first so that entity-encoded markup ({@code &lt;script&gt;}) is stripped
+     * too, then the sanitizer's output is decoded back to plain text. The result contains no tags.
+     *
+     * @param input the plain-text value; may be null or blank
+     * @return the value with all markup removed, as plain text (not HTML-encoded)
+     */
     public static String sanitizeStrict(String input) {
         if (StringUtils.isBlank(input)) return input;
-        return STRICT_POLICY.sanitize(input);
+        String decoded = Encoding.decodeHtml(input, false);
+        return Encoding.decodeHtml(STRICT_POLICY.sanitize(decoded), false);
     }
 
     public static String sanitizeRichText(String input) {
