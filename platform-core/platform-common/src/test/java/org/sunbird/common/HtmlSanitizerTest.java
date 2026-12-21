@@ -604,9 +604,16 @@ public class HtmlSanitizerTest {
     }
 
     @Test
-    public void testSanitizeUrlAllowsInlineImages() {
-        String png = "data:image/png;base64,iVBORw0KGgo=";
-        Assert.assertEquals(png, HtmlSanitizer.sanitizeUrl("draftImage", png));
+    public void testSanitizeUrlAllowsInlineMedia() {
+        String[] media = {
+                "data:image/png;base64,iVBORw0KGgo=",
+                "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+                "data:image/png,rawbytes",
+                "data:audio/mpeg;base64,AAAA",
+                "data:video/mp4;base64,AAAA",
+                "data:font/woff2;base64,AAAA"
+        };
+        for (String url : media) Assert.assertEquals(url, HtmlSanitizer.sanitizeUrl("src", url));
     }
 
     @Test
@@ -621,7 +628,9 @@ public class HtmlSanitizerTest {
                 "&#106;avascript:alert(1)",
                 "vbscript:msgbox(1)",
                 "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
-                "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+                "data:application/xhtml+xml,<x/>",
+                "data:,alert(1)",
+                "&AMP;#106;avascript:alert(1)"
         };
         for (String url : unsafe) {
             try {
@@ -634,16 +643,19 @@ public class HtmlSanitizerTest {
     }
 
     @Test
-    public void testSanitizeUrlRejectsCharactersThatEndAnAttribute() {
-        String[] unsafe = {"https://x.org/\"onmouseover=\"alert(1)", "https://x.org/<script>", "https://x.org/&quot;&gt;x"};
-        for (String url : unsafe) {
-            try {
-                HtmlSanitizer.sanitizeUrl("src", url);
-                Assert.fail("accepted " + url);
-            } catch (ClientException e) {
-                Assert.assertEquals("ERR_INVALID_URL", e.getErrCode());
-            }
-        }
+    public void testSanitizeUrlPercentEncodesCharactersThatEndAnAttribute() {
+        Assert.assertEquals("https://x.org/%22onmouseover=%22alert(1)", HtmlSanitizer.sanitizeUrl("src", "https://x.org/\"onmouseover=\"alert(1)"));
+        Assert.assertEquals("https://x.org/%3Cscript%3E", HtmlSanitizer.sanitizeUrl("src", "https://x.org/<script>"));
+        // A meeting link saved before, with its JSON query stored encoded, keeps saving and still works.
+        Assert.assertEquals("https://teams.x.com/l/meetup?context=%7B%22Tid%22:%22a%22%7D".replace("%7B", "{").replace("%7D", "}"),
+                HtmlSanitizer.sanitizeUrl("meetingLink", "https://teams.x.com/l/meetup?context={&#34;Tid&#34;:&#34;a&#34;}"));
+    }
+
+    @Test
+    public void testSanitizeUrlDecodesUppercaseEntitiesAndLeavesUnusableCodePointsEncoded() {
+        Assert.assertEquals("https://x.org/?a=1&b=2", HtmlSanitizer.sanitizeUrl("src", "https://x.org/?a=1&AMP;b=2"));
+        Assert.assertEquals("https://x.org/a&#0;b", HtmlSanitizer.sanitizeUrl("src", "https://x.org/a&#0;b"));
+        Assert.assertEquals("https://x.org/a&#xD800;b", HtmlSanitizer.sanitizeUrl("src", "https://x.org/a&#xD800;b"));
     }
 
     @Test
@@ -662,6 +674,24 @@ public class HtmlSanitizerTest {
         Assert.assertEquals("https://x.org/v.mp4?a=1&copy=2", savedMedia.get("src"));
         Assert.assertEquals("/assets/t.png", savedMedia.get("thumbnail"));
         Assert.assertEquals("Tom & Jerry", data.get("name"));
+    }
+
+    @Test(expected = ClientException.class)
+    public void testSanitizeMapRejectsAnUnsafeUrlInsideAJsonString() {
+        // The rejection must fail the save rather than send the JSON through the text path, which
+        // would decode &quot; into a bare quote and store invalid JSON.
+        Map<String, Object> data = new HashMap<>();
+        data.put("options", "[{\"value\":{\"text\":\"say &quot;hi&quot;\",\"src\":\"javascript:alert(1)\"}}]");
+        HtmlSanitizer.sanitizeMap(data);
+    }
+
+    @Test
+    public void testSanitizeMapKeepsAJsonStringValidWhenItsUrlsAreFine() throws Exception {
+        Map<String, Object> data = new HashMap<>();
+        data.put("options", "[{\"value\":{\"text\":\"say &quot;hi&quot; <b>x</b>\",\"src\":\"data:image/svg+xml;base64,AA\"}}]");
+        HtmlSanitizer.sanitizeMap(data);
+        Object parsed = JsonUtils.deserialize((String) data.get("options"), Object.class);
+        Assert.assertTrue(parsed instanceof List);
     }
 
     @Test(expected = ClientException.class)

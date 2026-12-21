@@ -48,6 +48,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -810,7 +811,7 @@ public class SearchProcessor {
 		// terms_set does not analyze its values, but the raw string field is indexed lowercase. Each
 		// repeated value would also count again towards the document's own value count.
 		List<Object> terms = values.stream()
-				.map(value -> value instanceof String ? ((String) value).toLowerCase() : value)
+				.map(value -> value instanceof String ? ((String) value).toLowerCase(Locale.ROOT) : value)
 				.distinct().collect(Collectors.toList());
 		return new TermsSetQueryBuilder(propertyName, terms).setMinimumShouldMatchScript(ownValueCount);
 	}

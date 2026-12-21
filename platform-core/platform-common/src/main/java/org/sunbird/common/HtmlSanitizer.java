@@ -69,9 +69,10 @@ public class HtmlSanitizer {
 
     // Applied after whitespace and control characters are removed and the value is lowercased.
     private static final Pattern UNSAFE_SCHEME = Pattern.compile("^(javascript|vbscript|data):");
-    private static final Pattern SAFE_DATA_IMAGE = Pattern.compile("^data:image/(png|gif|jpe?g|webp);base64,");
+    // Inline media is displayed, never run as a page, so data: is allowed for these types only.
+    private static final Pattern SAFE_DATA_MEDIA = Pattern.compile("^data:(image|audio|video|font)/");
 
-    private static final Pattern COMPLETE_ENTITY = Pattern.compile("&(?:(amp|lt|gt|quot|apos)|#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6}));");
+    private static final Pattern COMPLETE_ENTITY = Pattern.compile("&(?:((?i)amp|lt|gt|quot|apos)|#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6}));");
     private static final Map<String, String> NAMED_ENTITIES = new HashMap<>();
     static {
         NAMED_ENTITIES.put("amp", "&");
@@ -150,8 +151,13 @@ public class HtmlSanitizer {
      *
      * <p>A URL is not HTML, so running it through the HTML sanitizer corrupts it: OWASP decodes
      * entity names written without a {@code ;}, turning a {@code &copy=1} query parameter into
-     * {@code ©=1}. What makes a URL dangerous is its scheme ({@code javascript:}) and characters that
-     * end an HTML attribute ({@code " < >}), so those are what this rejects.
+     * {@code ©=1}. What makes a URL dangerous is a scheme that runs code ({@code javascript:},
+     * {@code vbscript:}, a {@code data:} document) and characters that end an HTML attribute
+     * ({@code " < >}). The schemes have no legitimate use and are rejected. The characters can appear
+     * in working URLs (a meeting link with JSON in its query), so they are percent-encoded instead,
+     * which browsers do anyway when they send the request. Because updates validate the stored node
+     * as a whole, only values with no legitimate use are rejected; anything else stored earlier
+     * keeps saving.
      *
      * <p>Values saved while URLs went through the HTML sanitizer are stored encoded
      * ({@code &amp;}, {@code &#61;}); only complete entities ending in {@code ;} are decoded, so they
@@ -159,8 +165,8 @@ public class HtmlSanitizer {
      *
      * @param fieldName the field the value belongs to, for the error message
      * @param value the URL; relative paths are allowed
-     * @return the URL with complete HTML entities decoded
-     * @throws ClientException if the URL uses an executable scheme or contains {@code " < >}
+     * @return the URL with complete HTML entities decoded and {@code " < >} percent-encoded
+     * @throws ClientException if the URL uses a scheme that runs code
      */
     public static String sanitizeUrl(String fieldName, String value) {
         if (StringUtils.isBlank(value)) return value;
@@ -170,11 +176,10 @@ public class HtmlSanitizer {
             if (decoded.equals(url)) break;
             url = decoded;
         }
-        if (url.indexOf('"') >= 0 || url.indexOf('<') >= 0 || url.indexOf('>') >= 0)
-            throw new ClientException(ERR_INVALID_URL, "Invalid URL in '" + fieldName + "': it contains \", < or >.");
+        url = url.replace("\"", "%22").replace("<", "%3C").replace(">", "%3E");
         // Browsers ignore whitespace and control characters inside a scheme ("java\tscript:").
         String scheme = url.replaceAll("[\\x00-\\x20\\x7F]", "").toLowerCase(Locale.ROOT);
-        if (UNSAFE_SCHEME.matcher(scheme).find() && !SAFE_DATA_IMAGE.matcher(scheme).find())
+        if (UNSAFE_SCHEME.matcher(scheme).find() && !SAFE_DATA_MEDIA.matcher(scheme).find())
             throw new ClientException(ERR_INVALID_URL, "Invalid URL in '" + fieldName + "': this URL scheme is not allowed.");
         return url;
     }
@@ -190,7 +195,10 @@ public class HtmlSanitizer {
             } else {
                 try {
                     int codePoint = m.group(2) != null ? Integer.parseInt(m.group(2)) : Integer.parseInt(m.group(3), 16);
-                    replacement = Character.isValidCodePoint(codePoint) ? new String(Character.toChars(codePoint)) : null;
+                    // NUL and lone surrogates are left encoded: they are not characters a URL can hold.
+                    boolean usable = Character.isValidCodePoint(codePoint) && codePoint != 0
+                            && !(codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE);
+                    replacement = usable ? new String(Character.toChars(codePoint)) : null;
                 } catch (NumberFormatException e) {
                     replacement = null;
                 }
@@ -207,14 +215,21 @@ public class HtmlSanitizer {
     }
 
     private static String sanitizeJsonString(String fieldName, String value, int depth, boolean inRichText) {
+        Object json;
         try {
-            Object json = JsonUtils.deserialize(value, Object.class);
-            if (json instanceof Map) {
-                sanitizeMap((Map<String, Object>) json, depth + 1, inRichText);
-            } else if (json instanceof List) {
-                json = ensureMutableList((List<Object>) json);
-                sanitizeList(fieldName, (List<Object>) json, depth + 1, inRichText);
-            }
+            json = JsonUtils.deserialize(value, Object.class);
+        } catch (Exception e) {
+            // Not valid JSON after all, so it is text. Only a parse failure lands here: a rejected URL
+            // inside valid JSON must fail the save, not send the whole JSON through the text path.
+            return inRichText ? sanitizeRichText(value) : sanitizeStrict(value);
+        }
+        if (json instanceof Map) {
+            sanitizeMap((Map<String, Object>) json, depth + 1, inRichText);
+        } else if (json instanceof List) {
+            json = ensureMutableList((List<Object>) json);
+            sanitizeList(fieldName, (List<Object>) json, depth + 1, inRichText);
+        }
+        try {
             return JsonUtils.serialize(json);
         } catch (Exception e) {
             return inRichText ? sanitizeRichText(value) : sanitizeStrict(value);
