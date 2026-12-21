@@ -2,6 +2,7 @@ package org.sunbird.common;
 
 import org.junit.Assert;
 import org.junit.Test;
+import org.sunbird.common.exception.ClientException;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -576,5 +577,107 @@ public class HtmlSanitizerTest {
         Assert.assertFalse(((String) data.get("description")).contains("<img"));
         Map<String, Object> sanitizedTranslations = (Map<String, Object>) data.get("translations");
         Assert.assertFalse(((String) sanitizedTranslations.get("hi")).contains("onerror"));
+    }
+
+    // === URL fields ===
+
+    @Test
+    public void testSanitizeUrlKeepsQueryParametersNamedLikeEntities() {
+        String url = "https://x.org/r?id=1&notify=true&copy=2&reg=3&para=4&times=5&lang=en";
+        Assert.assertEquals(url, HtmlSanitizer.sanitizeUrl("launchUrl", url));
+    }
+
+    @Test
+    public void testSanitizeUrlKeepsRelativePathsAndSignedUrls() {
+        Assert.assertEquals("/assets/public/content/do_1/video.mp4",
+                HtmlSanitizer.sanitizeUrl("src", "/assets/public/content/do_1/video.mp4"));
+        String signed = "https://cdn.x.org/a+b@c.mp4?sv=2020-08-04&sig=ab%2Bc==&se=2026-12-31T00:00:00Z";
+        Assert.assertEquals(signed, HtmlSanitizer.sanitizeUrl("src", signed));
+        Assert.assertEquals("https://x.org/My File's Video.mp4", HtmlSanitizer.sanitizeUrl("src", "https://x.org/My File's Video.mp4"));
+    }
+
+    @Test
+    public void testSanitizeUrlRestoresAValueTheHtmlSanitizerEncoded() {
+        Assert.assertEquals("https://cdn/x+d@e.mp4?sv=2020&sig=ab==",
+                HtmlSanitizer.sanitizeUrl("src", "https://cdn/x&#43;d&#64;e.mp4?sv&#61;2020&amp;sig&#61;ab&#61;&#61;"));
+        Assert.assertEquals("https://x.org/?a=1&b=2", HtmlSanitizer.sanitizeUrl("src", "https://x.org/?a=1&amp;amp;b=2"));
+    }
+
+    @Test
+    public void testSanitizeUrlAllowsInlineImages() {
+        String png = "data:image/png;base64,iVBORw0KGgo=";
+        Assert.assertEquals(png, HtmlSanitizer.sanitizeUrl("draftImage", png));
+    }
+
+    @Test
+    public void testSanitizeUrlRejectsExecutableSchemesInAnyDisguise() {
+        String[] unsafe = {
+                "javascript:alert(1)",
+                "JaVaScRiPt:alert(1)",
+                "  javascript:alert(1)",
+                "java\tscript:alert(1)",
+                "java\nscript:alert(1)",
+                "javascript&#58;alert(1)",
+                "&#106;avascript:alert(1)",
+                "vbscript:msgbox(1)",
+                "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+                "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+        };
+        for (String url : unsafe) {
+            try {
+                HtmlSanitizer.sanitizeUrl("launchUrl", url);
+                Assert.fail("accepted " + url);
+            } catch (ClientException e) {
+                Assert.assertEquals("ERR_INVALID_URL", e.getErrCode());
+            }
+        }
+    }
+
+    @Test
+    public void testSanitizeUrlRejectsCharactersThatEndAnAttribute() {
+        String[] unsafe = {"https://x.org/\"onmouseover=\"alert(1)", "https://x.org/<script>", "https://x.org/&quot;&gt;x"};
+        for (String url : unsafe) {
+            try {
+                HtmlSanitizer.sanitizeUrl("src", url);
+                Assert.fail("accepted " + url);
+            } catch (ClientException e) {
+                Assert.assertEquals("ERR_INVALID_URL", e.getErrCode());
+            }
+        }
+    }
+
+    @Test
+    public void testSanitizeMapTreatsUrlFieldsAsUrlsAtAnyDepth() {
+        Map<String, Object> media = new HashMap<>();
+        media.put("id", "video1");
+        media.put("src", "https://x.org/v.mp4?a=1&copy=2");
+        media.put("thumbnail", "/assets/t.png");
+        Map<String, Object> data = new HashMap<>();
+        data.put("name", "Tom & Jerry");
+        data.put("launchUrl", "https://x.org/play?x=1&not=2");
+        data.put("media", new ArrayList<>(Arrays.asList(media)));
+        HtmlSanitizer.sanitizeMap(data);
+        Assert.assertEquals("https://x.org/play?x=1&not=2", data.get("launchUrl"));
+        Map<String, Object> savedMedia = (Map<String, Object>) ((List<Object>) data.get("media")).get(0);
+        Assert.assertEquals("https://x.org/v.mp4?a=1&copy=2", savedMedia.get("src"));
+        Assert.assertEquals("/assets/t.png", savedMedia.get("thumbnail"));
+        Assert.assertEquals("Tom & Jerry", data.get("name"));
+    }
+
+    @Test(expected = ClientException.class)
+    public void testSanitizeMapRejectsAnUnsafeNestedUrl() {
+        Map<String, Object> media = new HashMap<>();
+        media.put("src", "javascript:alert(1)");
+        Map<String, Object> data = new HashMap<>();
+        data.put("media", new ArrayList<>(Arrays.asList(media)));
+        HtmlSanitizer.sanitizeMap(data);
+    }
+
+    @Test
+    public void testSanitizeMapLeavesAUrlFieldHoldingJsonToTheJsonPath() {
+        Map<String, Object> data = new HashMap<>();
+        data.put("url", "{\"en\":\"<b>x</b>\"}");
+        HtmlSanitizer.sanitizeMap(data);
+        Assert.assertFalse(((String) data.get("url")).contains("<b>"));
     }
 }
