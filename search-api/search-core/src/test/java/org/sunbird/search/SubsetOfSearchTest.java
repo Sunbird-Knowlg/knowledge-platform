@@ -11,6 +11,7 @@ import scala.concurrent.duration.Duration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,9 @@ public class SubsetOfSearchTest extends BaseSearchTest {
         dto.setProperties(properties);
         dto.setLimit(100);
         dto.setOperation(SearchConstants.SEARCH_OPERATION_AND);
+        // The default sort is on name and lastUpdatedOn, which these documents don't have; when no other
+        // suite has indexed them first, the search fails with "No mapping found ... to sort on".
+        dto.setSortBy(Collections.singletonMap("identifier", "asc"));
         Map<String, Object> result = Await.result(processor.processSearch(dto, true), AWAIT_TIMEOUT);
         Set<String> ids = new TreeSet<>();
         for (Object row : (List<?>) result.get("results")) ids.add((String) ((Map<?, ?>) row).get("identifier"));

@@ -148,9 +148,9 @@ class FrameworkActorTest extends BaseSpec with MockFactory {
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
     val node = getValidNode()
-    // No "" lookup is stubbed: a channel read with a blank id would fail the test.
-    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test.img", *, *).returns(notFoundFailure()).anyNumberOfTimes()
-    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test", *, *).returns(Future(node)).anyNumberOfTimes()
+    // Every read returns the framework node, so a channel lookup would find a node whose id isn't the
+    // channel's and fail the update with ERR_INVALID_CHANNEL_ID, as it did before the channel was optional.
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).returns(Future(node)).anyNumberOfTimes()
     (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).returns(Future(getValidNode()))
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
 
