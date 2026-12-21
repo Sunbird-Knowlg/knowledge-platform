@@ -24,7 +24,30 @@ import scala.jdk.CollectionConverters._
 
 class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
 
-  "TermBulkManager.bulkUpdateTerm" should "aggregate per-row results, reporting RESOURCE_NOT_FOUND for an identifier that doesn't resolve" in {
+  "TermBulkManager.bulkUpdateTerm" should "fail a row whose identifier is not a Term, without writing it" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+
+    val framework = new Node()
+    framework.setIdentifier("ncf")
+    framework.setNodeType("DATA_NODE")
+    framework.setObjectType("Framework")
+    framework.setMetadata(new util.HashMap[String, AnyRef]() {{ put("status", "Live") }})
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf", *, *).returns(Future(framework)).anyNumberOfTimes()
+    // graphDB.upsertNode is intentionally left un-stubbed: ScalaMock fails the test if anything is written.
+
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf", "description" -> "overwritten"))
+
+    val response = Await.result(TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)), 10.seconds)
+    assert(response.getResponseCode == ResponseCode.PARTIAL_SUCCESS)
+    val result = response.getResult.get("results").asInstanceOf[util.List[util.Map[String, AnyRef]]].get(0)
+    assert(result.get("status") == "FAILED")
+    assert(result.get("errCode") == "ERR_INVALID_TERM")
+  }
+
+  it should "aggregate per-row results, reporting RESOURCE_NOT_FOUND for an identifier that doesn't resolve" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
@@ -678,6 +701,31 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.summary("toRetire") shouldBe 0
   }
 
+  it should "link by code when the target's name is another term's code, so an untouched re-upload keeps the link" in {
+    // "Alpha" got code `alpha` and was renamed "Gamma"; a new "Alpha" then got `alpha_2`.
+    val gamma = activeTerm("fw1_competency_alpha", "competency", "alpha", "Gamma")
+    val alpha = activeTerm("fw1_competency_alpha_2", "competency", "alpha_2", "Alpha")
+    val skill = activeTerm("fw1_skill_s", "skill", "s", "S").copy(associations = List("fw1_competency_alpha_2"))
+    val active = List(gamma, alpha, skill)
+    val downloaded = TermSheetClassifier.buildDownloadRows(active, Set("competency", "skill"))
+    downloaded.find(_(0) == "skill").get(2) shouldBe "competency:alpha_2"
+
+    val rows = downloaded.zipWithIndex.map {
+      case (cols, i) => sheetRow(i, cols(0), cols(1), "", assoc = cols(2).split(",").filter(_.nonEmpty).toList, description = cols(3))
+    }
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency", "skill"))
+    result.valid shouldBe true
+    result.summary("unchanged") shouldBe 3
+    result.summary("toUpdate") shouldBe 0
+  }
+
+  it should "still link by name when the name is the target's own code" in {
+    val alpha = activeTerm("fw1_competency_alpha", "competency", "alpha", "Alpha")
+    val skill = activeTerm("fw1_skill_s", "skill", "s", "S").copy(associations = List("fw1_competency_alpha"))
+    TermSheetClassifier.buildDownloadRows(List(alpha, skill), Set("competency", "skill"))
+      .find(_(0) == "skill").get(2) shouldBe "competency:Alpha"
+  }
+
   it should "flag ERR_DUPLICATE_CODE for a create row whose (Category, Code) matches a previously-retired term's key, fed in via fetchRetiredTermKeys" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
@@ -759,6 +807,33 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
 
     val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
     result.map(_.identifier) shouldBe List("fw1_competency_cm1")
+  }
+
+  it should "leave out a term of a framework whose code starts with this framework's code" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val own = termNodeWithCategory("fw1_competency_cm1", "competency", "cm1", "CM1", "Live")
+    // Framework `fw1_extra`, same category: its ids also start with "fw1_".
+    val foreign = termNodeWithCategory("fw1_extra_competency_cm9", "competency", "cm9", "CM9", "Live")
+    val foreignRetired = termNodeWithCategory("fw1_extra_competency_cm8", "competency", "cm8", "CM8", "Retired")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(own, foreign)))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(foreignRetired)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_cm1")
+    Await.result(TermBulkManager.fetchRetiredTermKeys("domain", "fw1", Set("competency")), 10.seconds) shouldBe empty
+  }
+
+  it should "keep a term whose stored code has uppercase or spaces, as its id is the slug of that code" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val typed = termNodeWithCategory("fw1_competency_patient-care", "competency", "Patient Care", "Patient Care", "Live")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(typed)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_patient-care")
   }
 
   it should "return a stored name with '&' as plain text, as the sanitizer saved it" in {

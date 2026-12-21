@@ -15,7 +15,7 @@ import org.sunbird.utils.taxonomy.TaxonomyUtil
 
 import java.io.File
 import java.util
-import java.util.Locale
+import java.util.concurrent.CompletionException
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 
@@ -180,7 +180,16 @@ object TermBulkManager {
       row
     }
 
-    Future(rowRequest).flatMap(DataNode.update(_)).map { node =>
+    // DataNode.update validates against the stored node's own schema, so declaring "Term" above does not
+    // stop an identifier of another type (a Framework, a Content) from being written through this API.
+    val termOnly: Future[Unit] = oec.graphService.getNodeByUniqueId("domain", identifier, false, new Request())
+      .recoverWith { case e: CompletionException => Future.failed(e.getCause) }
+      .map { node =>
+        if (!StringUtils.equalsIgnoreCase(Option(node.getObjectType).getOrElse("").replace("Image", ""), "Term"))
+          throw new ClientException("ERR_INVALID_TERM", s"Identifier '$identifier' is not a Term")
+      }
+
+    termOnly.flatMap(_ => DataNode.update(rowRequest)).map { node =>
       val row = new util.HashMap[String, AnyRef]()
       row.put("index", index.asInstanceOf[Integer])
       row.put("identifier", node.getIdentifier)
@@ -228,9 +237,16 @@ object TermBulkManager {
       filters.add(statusFilter)
       val mc = MetadataCriterion.create(filters)
       val criteria = new SearchCriteria { { addMetadata(mc); setCountQuery(false); setGraphId(graphId) } }
+      // A term's id is built from its framework, category and code, so rebuilding it tells this framework's
+      // terms apart from another's. A prefix test can't: framework `fw1` would also take `fw1_extra`'s terms.
       oec.graphService.getNodeByUniqueIds(graphId, criteria).map { nodes =>
-        val prefix = frameworkId.toLowerCase(Locale.ROOT) + "_"
-        nodes.asScala.filter(n => Option(n.getIdentifier).exists(_.toLowerCase(Locale.ROOT).startsWith(prefix))).toList
+        nodes.asScala.filter { n =>
+          val md = n.getMetadata
+          scala.util.Try(TaxonomyUtil.generateIdentifier(
+            TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
+            Option(md.get("code")).map(_.toString).getOrElse("")))
+            .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
+        }.toList
       }
     }
   }

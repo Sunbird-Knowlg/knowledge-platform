@@ -807,7 +807,12 @@ public class SearchProcessor {
 	QueryBuilder getSubsetOfQuery(String propertyName, List<Object> values) {
 		Script ownValueCount = new Script(ScriptType.INLINE, Script.DEFAULT_SCRIPT_LANG,
 				"Math.max(1, doc[params.field].size())", Collections.singletonMap("field", propertyName));
-		return new TermsSetQueryBuilder(propertyName, values).setMinimumShouldMatchScript(ownValueCount);
+		// terms_set does not analyze its values, but the raw string field is indexed lowercase. Each
+		// repeated value would also count again towards the document's own value count.
+		List<Object> terms = values.stream()
+				.map(value -> value instanceof String ? ((String) value).toLowerCase() : value)
+				.distinct().collect(Collectors.toList());
+		return new TermsSetQueryBuilder(propertyName, terms).setMinimumShouldMatchScript(ownValueCount);
 	}
 
 	private QueryBuilder getNotInQuery(String propertyName, List<Object> values) {

@@ -143,6 +143,24 @@ class FrameworkActorTest extends BaseSpec with MockFactory {
     assert("successful".equals(response.getParams.getStatus))
   }
 
+  it should "update a framework when no channel is sent, without looking one up" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val node = getValidNode()
+    // No "" lookup is stubbed: a channel read with a blank id would fail the test.
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test.img", *, *).returns(notFoundFailure()).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test", *, *).returns(Future(node)).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).returns(Future(getValidNode()))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(getFrameworkNode())).anyNumberOfTimes()
+
+    val request = getFrameworkRequest()
+    request.putAll(mutable.Map[String, AnyRef]("description" -> "test desc").asJava)
+    request.setOperation(Constants.UPDATE_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("successful".equals(response.getParams.getStatus))
+  }
+
   it should "return node_id with the .img suffix when updating a Live framework, without flipping the live node's own status" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]

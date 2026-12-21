@@ -289,10 +289,14 @@ object TermSheetClassifier {
       val byIdentifier: Map[String, ActiveTerm] = activeTerms.map(t => t.identifier -> t).toMap
       val nameCounts: Map[(String, String), Int] = activeTerms
         .groupBy(t => (t.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(t.name))).map { case (k, ts) => k -> ts.size }
+      val idByCodeKey: Map[(String, String), String] = activeTerms.map(t => normKey(t.category, t.code) -> t.identifier).toMap
       def link(target: ActiveTerm): String = {
         val nameIsUnique = nameCounts.getOrElse((target.category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(target.name)), 0) == 1
         val nameIsSafe = target.name.trim.nonEmpty && !target.name.exists(c => c == ',' || c == ':')
-        s"${target.category}:${if (nameIsUnique && nameIsSafe) target.name.trim else target.code}"
+        // On upload a link is looked up as a code before a name, so a name that is another term's code
+        // would come back as that other term.
+        val nameIsAnotherCode = idByCodeKey.get(normKey(target.category, target.name)).exists(_ != target.identifier)
+        s"${target.category}:${if (nameIsUnique && nameIsSafe && !nameIsAnotherCode) target.name.trim else target.code}"
       }
       activeTerms.sortBy(t => (t.category, t.name.toLowerCase(Locale.ROOT), t.code)).map { t =>
         List(t.category, t.name, t.associations.flatMap(byIdentifier.get).map(link).mkString(","), t.description)

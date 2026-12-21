@@ -133,24 +133,28 @@ class FrameworkActor @Inject()(implicit oec: OntologyEngineContext) extends Base
     val frameworkId = request.getContext.getOrDefault(Constants.IDENTIFIER, "").asInstanceOf[String]
     val graphId = request.getContext.getOrDefault("graph_id", "domain").asInstanceOf[String]
     val channel = request.getRequest.getOrDefault(Constants.CHANNEL, "").asInstanceOf[String]
+    def doUpdate(): Future[Response] = DataNode.update(request).map(node => {
+      ResponseHandler.OK.put("node_id", node.getIdentifier).put("versionKey", node.getMetadata.get("versionKey"))
+    })
     FrameworkManager.assertFrameworkEditable(graphId, frameworkId).flatMap { node =>
       FrameworkManager.assertObjectType(expectedObjectType(request), node.getObjectType, frameworkId)
-      val getChannelReq = new Request()
-      getChannelReq.setContext(new util.HashMap[String, AnyRef]() {
-        {
-          putAll(request.getContext)
-        }
-      })
-      getChannelReq.getContext.put(Constants.SCHEMA_NAME, Constants.CHANNEL_SCHEMA_NAME)
-      getChannelReq.getContext.put(Constants.VERSION, Constants.CHANNEL_SCHEMA_VERSION)
-      getChannelReq.put(Constants.IDENTIFIER, channel)
-      DataNode.read(getChannelReq).map(channelNode => {
-        if (null != channelNode && StringUtils.equalsAnyIgnoreCase(channelNode.getIdentifier, channel)) {
-          DataNode.update(request).map(node => {
-            ResponseHandler.OK.put("node_id", node.getIdentifier).put("versionKey", node.getMetadata.get("versionKey"))
-          })
-        } else throw new ClientException("ERR_INVALID_CHANNEL_ID", "Please provide valid channel identifier")
-      }).flatten
+      // The channel is optional on update, as it always was; it is only checked when one is sent.
+      if (StringUtils.isBlank(channel)) doUpdate()
+      else {
+        val getChannelReq = new Request()
+        getChannelReq.setContext(new util.HashMap[String, AnyRef]() {
+          {
+            putAll(request.getContext)
+          }
+        })
+        getChannelReq.getContext.put(Constants.SCHEMA_NAME, Constants.CHANNEL_SCHEMA_NAME)
+        getChannelReq.getContext.put(Constants.VERSION, Constants.CHANNEL_SCHEMA_VERSION)
+        getChannelReq.put(Constants.IDENTIFIER, channel)
+        DataNode.read(getChannelReq).map(channelNode => {
+          if (null != channelNode && StringUtils.equalsAnyIgnoreCase(channelNode.getIdentifier, channel)) doUpdate()
+          else throw new ClientException("ERR_INVALID_CHANNEL_ID", "Please provide valid channel identifier")
+        }).flatten
+      }
     }
   }
 

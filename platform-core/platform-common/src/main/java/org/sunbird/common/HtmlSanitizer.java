@@ -20,6 +20,9 @@ public class HtmlSanitizer {
     
     private static final PolicyFactory STRICT_POLICY = new HtmlPolicyBuilder().toFactory();
 
+    /** Upper bound on {@link #sanitizeStrict} passes; real input settles in one or two. */
+    private static final int MAX_STRICT_PASSES = 5;
+
     private static final PolicyFactory RICH_TEXT_POLICY = new HtmlPolicyBuilder()
             .allowElements("p", "br", "b", "i", "u", "strong", "em", "ul", "ol", "li",
                     "h1", "h2", "h3", "h4", "h5", "h6", "span", "div", "table", "thead",
@@ -62,15 +65,24 @@ public class HtmlSanitizer {
      * search, URLs). Output encoding belongs to whatever renders the value as HTML.
      *
      * <p>The input is decoded first so that entity-encoded markup ({@code &lt;script&gt;}) is stripped
-     * too, then the sanitizer's output is decoded back to plain text. The result contains no tags.
+     * too, then the sanitizer's output is decoded back to plain text. One pass is not enough: stripping
+     * a tag can join the text around it into a new one ({@code <<b>img ...>} becomes {@code <img ...>}),
+     * and so can decoding a double-encoded value. The pass is therefore repeated until the value stops
+     * changing. If it is still changing after {@link #MAX_STRICT_PASSES} passes, the sanitizer's
+     * entity-encoded output is returned instead, which cannot contain a tag. The result contains no tags.
      *
      * @param input the plain-text value; may be null or blank
      * @return the value with all markup removed, as plain text (not HTML-encoded)
      */
     public static String sanitizeStrict(String input) {
         if (StringUtils.isBlank(input)) return input;
-        String decoded = Encoding.decodeHtml(input, false);
-        return Encoding.decodeHtml(STRICT_POLICY.sanitize(decoded), false);
+        String current = input;
+        for (int pass = 0; pass < MAX_STRICT_PASSES; pass++) {
+            String next = Encoding.decodeHtml(STRICT_POLICY.sanitize(Encoding.decodeHtml(current, false)), false);
+            if (next.equals(current)) return current;
+            current = next;
+        }
+        return STRICT_POLICY.sanitize(current);
     }
 
     public static String sanitizeRichText(String input) {

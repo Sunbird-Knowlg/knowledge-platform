@@ -151,6 +151,30 @@ public class HtmlSanitizerTest {
     }
 
     @Test
+    public void testSanitizeStrictDoesNotRebuildATagFromItsPieces() {
+        // Stripping <b> joins the text around it into a new tag; decoding a double-encoded value does too.
+        String[] inputs = {
+                "<<b>img src=x onerror=alert(1)>N",
+                "&amp;lt;img src=x onerror=alert(1)&amp;gt;Name",
+                "&lt;<b></b>img src=x onerror=alert(1)&gt;",
+                "<<<<<<<b>b>b>b>b>b>img src=x onerror=alert(1)>Z"
+        };
+        for (String input : inputs) {
+            String result = HtmlSanitizer.sanitizeStrict(input);
+            Assert.assertFalse(input + " -> " + result, result.matches("(?s).*<[a-zA-Z!/?].*"));
+            Assert.assertFalse(HtmlSanitizer.sanitizeStrict(result).matches("(?s).*<[a-zA-Z!/?].*"));
+        }
+        Assert.assertEquals("N", HtmlSanitizer.sanitizeStrict(inputs[0]));
+        Assert.assertEquals("Name", HtmlSanitizer.sanitizeStrict(inputs[1]));
+    }
+
+    @Test
+    public void testSanitizeStrictKeepsComparisonSignsInPlainText() {
+        Assert.assertEquals("3 > 2 and 1 < 4", HtmlSanitizer.sanitizeStrict("3 > 2 and 1 < 4"));
+        Assert.assertEquals("Tom & Jerry <3", HtmlSanitizer.sanitizeStrict("Tom & Jerry <3"));
+    }
+
+    @Test
     public void testSanitizeMapStoresPlainTextForPlainFieldsAndHtmlForRichText() {
         Map<String, Object> data = new HashMap<>();
         data.put("name", "Communication & Ethics");

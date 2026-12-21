@@ -79,6 +79,25 @@ public class SubsetOfSearchTest extends BaseSearchTest {
     }
 
     @Test
+    public void matchesValuesRegardlessOfTheirCase() throws Exception {
+        List<Map> properties = new ArrayList<>();
+        properties.add(property("skill", SearchConstants.SEARCH_OPERATION_SUBSET_OF, Arrays.asList("S1")));
+        properties.add(property("competencyFramework", SearchConstants.SEARCH_OPERATION_EQUAL, Arrays.asList("fw_a")));
+
+        Assert.assertEquals(new TreeSet<>(Arrays.asList("do_only_s1", "do_upper_s1")), search(properties));
+    }
+
+    @Test
+    public void doesNotLetARepeatedValueCountTwice() throws Exception {
+        // ["s1", "s1"] must not let do_s1_s4 through: s4 is not in the list.
+        List<Map> properties = new ArrayList<>();
+        properties.add(property("skill", SearchConstants.SEARCH_OPERATION_SUBSET_OF, Arrays.asList("s1", "s1", "S1")));
+        properties.add(property("competencyFramework", SearchConstants.SEARCH_OPERATION_EQUAL, Arrays.asList("fw_a")));
+
+        Assert.assertEquals(new TreeSet<>(Arrays.asList("do_only_s1", "do_upper_s1")), search(properties));
+    }
+
+    @Test
     public void respectsTheOtherFilters() throws Exception {
         List<Map> properties = new ArrayList<>();
         properties.add(property("skill", SearchConstants.SEARCH_OPERATION_SUBSET_OF, Arrays.asList("s1")));
