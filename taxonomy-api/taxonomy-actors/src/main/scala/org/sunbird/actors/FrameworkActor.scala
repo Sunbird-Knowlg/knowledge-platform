@@ -219,20 +219,21 @@ class FrameworkActor @Inject()(implicit oec: OntologyEngineContext) extends Base
             getFrameworkReq.getContext.put(Constants.VERSION, request.getContext.getOrDefault(Constants.VERSION, Constants.FRAMEWORK_SCHEMA_VERSION))
             getFrameworkReq.put(Constants.IDENTIFIER, frameworkId)
             val subGraph: Future[SubGraph] = DataSubGraph.read(getFrameworkReq)
-            subGraph.map(data => {
+            subGraph.flatMap(data => {
               val frameworkHierarchy = FrameworkManager.getCompleteMetadata(frameworkId, data, true)
               CategoryCache.setFramework(frameworkId, frameworkHierarchy)
               val hierarchy = ScalaJsonUtils.serialize(frameworkHierarchy)
-              if (Platform.getBoolean("service.db.cassandra.enabled", true)) {
+              // Report success only once the readable hierarchy is stored; a failed write must not look published.
+              val persisted: Future[Unit] = if (Platform.getBoolean("service.db.cassandra.enabled", true)) {
                 val req = new Request(request)
                 req.put("hierarchy", hierarchy)
                 req.put("identifier", frameworkId)
-                oec.graphService.saveExternalProps(req)
-              } else RedisCache.set("fw:"+frameworkId, hierarchy)
-              ResponseHandler.OK.put(Constants.PUBLISH_STATUS, s"Publish Event for Framework Id '${frameworkId}' is pushed Successfully!")
+                oec.graphService.saveExternalProps(req).map(_ => ())
+              } else Future(RedisCache.set("fw:"+frameworkId, hierarchy))
+              persisted.map(_ => ResponseHandler.OK.put(Constants.PUBLISH_STATUS, s"Publish Event for Framework Id '${frameworkId}' is pushed Successfully!")
                 .put(Constants.IDENTIFIER, frameworkId)
                 .put("status", "Live")
-                .put("version", liveNode.getMetadata.get("version")) // business publish-counter, distinct from Constants.VERSION
+                .put("version", liveNode.getMetadata.get("version"))) // business publish-counter, distinct from Constants.VERSION
             })
           }
         } else throw new ClientException("ERR_INVALID_FRAMEWORK_ID", "Please provide valid framework identifier")

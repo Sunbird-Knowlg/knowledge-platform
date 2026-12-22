@@ -1,6 +1,6 @@
 package org.sunbird.managers
 
-import org.sunbird.common.{Platform, Slug}
+import org.sunbird.common.{HtmlSanitizer, Platform, Slug}
 
 import java.util.Locale
 
@@ -29,9 +29,16 @@ object TermCodeGenerator {
   private def maxCodeLength: Int = Platform.getInteger("competencyframework.bulk.generated_code_max_length", 50)
   private val WHITESPACE_RE = "[\\s\\u00A0\\u200B]+"
 
-  /** How names are compared: trimmed, inner whitespace collapsed, case-insensitive (Locale.ROOT). */
-  def normName(name: String): String =
-    Option(name).getOrElse("").replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
+  /**
+   * How names are compared: in the form a save stores them (markup stripped by the plain-text sanitizer),
+   * trimmed, inner whitespace collapsed, case-insensitive (Locale.ROOT).
+   */
+  def normName(name: String): String = {
+    val text = Option(name).getOrElse("")
+    // Only markup or entities can change under the sanitizer; skip it for the usual plain name.
+    val stored = if (text.indexOf('<') < 0 && text.indexOf('&') < 0) text else Option(HtmlSanitizer.sanitizeStrict(text)).getOrElse("")
+    stored.replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
+  }
 
   /** A lowercase [a-z0-9_] token: transliterated, every other run of characters collapsed to one `_`. */
   private def toToken(text: String): String =
@@ -60,7 +67,7 @@ object TermCodeGenerator {
   def assignCodes(rows: List[TermSheetReader.SheetRow], activeTerms: List[TermSheetClassifier.ActiveTerm],
                   retiredKeys: Set[(String, String)]): List[TermSheetReader.SheetRow] = {
     val typedCodes: Set[(String, String)] =
-      rows.filter(_.code.nonEmpty).map(r => catKey(r.category) -> r.code.toLowerCase(Locale.ROOT)).toSet
+      rows.filter(_.code.nonEmpty).map(r => catKey(r.category) -> slugKey(r.code)).toSet
 
     // Codes already in use per category, in slug form. Grows as codes are generated.
     val taken = scala.collection.mutable.Map.empty[String, scala.collection.mutable.Set[String]]
@@ -71,7 +78,7 @@ object TermCodeGenerator {
 
     // An active term whose code is typed on another row is already spoken for, so a name match must skip it.
     val activeByName: Map[(String, String), List[TermSheetClassifier.ActiveTerm]] =
-      activeTerms.filterNot(t => typedCodes.contains(catKey(t.category) -> t.code.toLowerCase(Locale.ROOT)))
+      activeTerms.filterNot(t => typedCodes.contains(catKey(t.category) -> slugKey(t.code)))
         .groupBy(t => catKey(t.category) -> normName(t.name))
 
     rows.sortBy(_.index).map { row =>

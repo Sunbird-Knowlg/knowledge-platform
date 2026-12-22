@@ -17,7 +17,17 @@ import scala.jdk.CollectionConverters._
  */
 object TermSheetClassifier {
 
-  case class ActiveTerm(identifier: String, category: String, code: String, name: String, description: String, status: String, associations: List[String] = Nil)
+  // unlinked: the term has no hasSequenceMember in-link at all, neither from a category instance nor from a
+  // parent term -- what a create leaves behind when the term saved but its category link didn't.
+  case class ActiveTerm(identifier: String, category: String, code: String, name: String, description: String, status: String,
+                        associations: List[String] = Nil, unlinked: Boolean = false)
+
+  /**
+   * True for a term whose category link failed to save after the term itself was created. It is still found by
+   * its id, so a re-upload matches it and must restore the link instead of treating the row as unchanged. A term
+   * linked only from its parent term (a child in a hierarchy) is not unlinked and is left as it is.
+   */
+  private[managers] def missingCategoryLink(term: ActiveTerm): Boolean = term.unlinked
 
   private[managers] case class RowIssue(code: String, msg: String, token: Option[String] = None)
 
@@ -44,8 +54,10 @@ object TermSheetClassifier {
                                                       // ClassificationResults in tests keep compiling unmodified.
                                                       fileWarnings: List[RowIssue] = Nil)
 
+  // Codes are compared in the slug form the term's id is built from, so `Patient Care` and `patient-care`,
+  // which would get the same id, count as the same code everywhere a code is matched.
   private[managers] def normKey(category: String, code: String): (String, String) =
-    (category.trim.toLowerCase(Locale.ROOT), code.trim.toLowerCase(Locale.ROOT))
+    (category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.slugKey(code.trim))
 
   private[managers] def classifyAndValidate(frameworkId: String, uploadedRows: List[TermSheetReader.SheetRow],
                                              activeTerms: List[ActiveTerm], attachedCategories: Set[String],
@@ -111,6 +123,14 @@ object TermSheetClassifier {
       (fromSheet ++ fromFramework).groupBy(_._1).map { case (k, pairs) => k -> pairs.map(_._2).distinct }
     }
 
+    // Exact (case-insensitive) code keys, for resolving links: a link that names a code as typed wins, then a
+    // name, and only then a code that merely slugs the same, so a name never lands on a different term
+    // whose code happens to slug like it.
+    def exactKey(category: String, code: String): (String, String) = (category.trim.toLowerCase(Locale.ROOT), code.trim.toLowerCase(Locale.ROOT))
+    val sheetIdByExactKey: Map[(String, String), String] = rows.filter(_.code.nonEmpty)
+      .flatMap(r => sheetIdentifiers.get(normKey(r.category, r.code)).map(id => exactKey(r.category, r.code) -> id)).toMap
+    val activeByExactKey: Map[(String, String), ActiveTerm] = activeTerms.map(t => exactKey(t.category, t.code) -> t).toMap
+
     def resolve(row: TermSheetReader.SheetRow): (List[String], List[String], List[RowIssue]) = {
       val ids = scala.collection.mutable.ListBuffer.empty[String]
       val tokensOk = scala.collection.mutable.ListBuffer.empty[String]
@@ -119,11 +139,15 @@ object TermSheetClassifier {
       row.associatedTermsRaw.foreach { token =>
         val parts = token.split(":", 2)
         val k = normKey(parts(0), parts(1))
+        val ek = exactKey(parts(0), parts(1))
         // A code match always wins, so sheets written with codes resolve exactly as before.
-        val byCode = sheetIdentifiers.get(k)
-          .orElse(activeByKey.get(k).filterNot(t => retiredIdSet.contains(t.identifier)).map(_.identifier))
-        val byName = if (byCode.isDefined) Nil
+        val byExactCode = sheetIdByExactKey.get(ek)
+          .orElse(activeByExactKey.get(ek).filterNot(t => retiredIdSet.contains(t.identifier)).map(_.identifier))
+        val nameMatches = if (byExactCode.isDefined) Nil
           else identifiersByName.getOrElse((parts(0).trim.toLowerCase(Locale.ROOT), TermCodeGenerator.normName(parts(1))), Nil)
+        val byCode = byExactCode.orElse(if (nameMatches.nonEmpty) None else sheetIdentifiers.get(k)
+          .orElse(activeByKey.get(k).filterNot(t => retiredIdSet.contains(t.identifier)).map(_.identifier)))
+        val byName = if (byCode.isDefined) Nil else nameMatches
         // The reader only catches a self-link against a typed code; a generated or name-matched code is
         // only known here, so check every resolved token against the row's own term.
         (byCode, byName) match {
@@ -160,7 +184,8 @@ object TermSheetClassifier {
       case (p, ids, _) if p.rowType == "update" && p.errors.isEmpty => (p.matched.get, p.row, ids)
     }
     def changes(term: ActiveTerm, row: TermSheetReader.SheetRow, ids: List[String]): Boolean =
-      row.name != term.name || row.description != term.description || ids.toSet != term.associations.toSet
+      row.name != term.name || row.description != term.description || ids.toSet != term.associations.toSet ||
+        missingCategoryLink(term)
     val updates: List[(ActiveTerm, TermSheetReader.SheetRow, List[String])] = matchedRows.filter { case (t, r, ids) => changes(t, r, ids) }
     val unchangedIndices: Set[Int] = matchedRows.filterNot { case (t, r, ids) => changes(t, r, ids) }.map(_._2.index).toSet
 
@@ -244,7 +269,8 @@ object TermSheetClassifier {
     val planUpdates = updates.map { case (term, row, ids) =>
       val metaChanges = List(
         if (row.name != term.name) Some("name") else None,
-        if (row.description != term.description) Some("description") else None
+        if (row.description != term.description) Some("description") else None,
+        if (missingCategoryLink(term)) Some("categories") else None
       ).flatten
       val rowTokenById: Map[String, String] = ids.zip(tokensByIndex.getOrElse(row.index, Nil)).toMap
       val existingIds = term.associations.toSet
