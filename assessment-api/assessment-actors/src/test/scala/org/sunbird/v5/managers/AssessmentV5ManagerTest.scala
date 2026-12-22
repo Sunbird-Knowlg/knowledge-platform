@@ -469,6 +469,18 @@ class AssessmentV5ManagerTest extends FlatSpec with Matchers {
     result should include("data-asset-variable=\"vid1\"")
   }
 
+  it should "render a URL stored HTML-encoded by the old sanitizer the same as the raw URL, without encoding it twice" in {
+    val raw = videoSolution("https://cdn.x.org/v.mp4?sv=2020&sig=ab==", "https://cdn.x.org/t.png?a=1&b=2")
+    val legacy = videoSolution("https://cdn.x.org/v.mp4?sv&#61;2020&amp;sig&#61;ab&#61;&#61;", "https://cdn.x.org/t.png?a&#61;1&amp;b&#61;2")
+    legacy shouldBe raw
+    raw should include("src=\"https://cdn.x.org/v.mp4?sv=2020&amp;sig=ab==\"")
+    raw should not include "&amp;amp;"
+  }
+
+  it should "leave a bare &copy= query parameter alone" in {
+    videoSolution("https://cdn.x.org/v.mp4?a=1&copy=2", "") should include("src=\"https://cdn.x.org/v.mp4?a=1&amp;copy=2\"")
+  }
+
   it should "escape a quote in media src so it cannot break out of the attribute" in {
     val result = videoSolution("x\" onerror=\"alert(1)", "t.png")
     result should not include "\" onerror=\"alert"

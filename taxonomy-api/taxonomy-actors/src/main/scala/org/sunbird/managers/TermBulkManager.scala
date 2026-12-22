@@ -10,6 +10,7 @@ import org.sunbird.graph.OntologyEngineContext
 import org.sunbird.graph.common.enums.SystemProperties
 import org.sunbird.graph.dac.model.{Filter, MetadataCriterion, Node, SearchConditions, SearchCriteria}
 import org.sunbird.graph.nodes.DataNode
+import org.sunbird.telemetry.logger.TelemetryManager
 import org.sunbird.utils.{Constants, CsvUtil, FutureUtil}
 import org.sunbird.utils.taxonomy.TaxonomyUtil
 
@@ -67,9 +68,18 @@ object TermBulkManager {
           createIdByRowIndex.get(row.index).map(id => buildAssociateRow(id, ids, None, None))
         }
         val updateAssocRows: List[util.Map[String, AnyRef]] = result.updates.map { case (term, row, ids) =>
-          buildAssociateRow(term.identifier, ids,
+          val assocRow = buildAssociateRow(term.identifier, ids,
             if (row.name != term.name) Some(row.name) else None,
             if (row.description != term.description) Some(row.description) else None)
+          // Restore a missing link from the category instance. The update replaces the term's category links
+          // with this list, so the ones it already has are sent too.
+          if (TermSheetClassifier.missingCategoryLink(frameworkId, term)) {
+            val links = (term.categoryLinks.getOrElse(Nil) :+ TaxonomyUtil.generateIdentifier(frameworkId, term.category)).distinct
+            assocRow.put("categories", new util.ArrayList[util.Map[String, AnyRef]](links.map { id =>
+              val link = new util.HashMap[String, AnyRef](); link.put("identifier", id); link: util.Map[String, AnyRef]
+            }.asJava))
+          }
+          assocRow
         }
         val combinedRows: util.List[util.Map[String, AnyRef]] = (createAssocRows ++ updateAssocRows).asJava
 
@@ -206,7 +216,9 @@ object TermBulkManager {
     } recover {
       case e: ResourceNotFoundException => failureRow("RESOURCE_NOT_FOUND", e.getMessage)
       case e: ClientException => failureRow(e.getErrCode, e.getMessage)
-      case e: Exception => failureRow(ResponseCode.SERVER_ERROR.name, "Internal Server Error")
+      case e: Exception =>
+        TelemetryManager.error(s"TermBulkManager: failed to update term $identifier", e)
+        failureRow(ResponseCode.SERVER_ERROR.name, "Internal Server Error")
     }
   }
 
@@ -283,7 +295,12 @@ object TermBulkManager {
           status = md.getOrDefault("status", "").asInstanceOf[String],
           associations = Option(n.getOutRelations).map(_.asScala
             .filter(r => StringUtils.equals(r.getRelationType, ASSOCIATION_RELATION))
-            .map(_.getEndNodeId).toList).getOrElse(Nil)
+            .map(_.getEndNodeId).toList).getOrElse(Nil),
+          categoryLinks = Some(Option(n.getInRelations).map(_.asScala
+            .filter(r => StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
+              // a parent term's link has the same type; only links from a category (instance) count
+              Option(r.getStartNodeObjectType).filter(_.nonEmpty).forall(t => Set("categoryinstance", "category").contains(t.replace("Image", "").toLowerCase(Locale.ROOT))))
+            .map(_.getStartNodeId).toList).getOrElse(Nil))
         )
       }
     }

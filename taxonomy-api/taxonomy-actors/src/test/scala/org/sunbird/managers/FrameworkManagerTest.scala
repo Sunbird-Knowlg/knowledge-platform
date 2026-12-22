@@ -324,6 +324,42 @@ class FrameworkManagerTest extends FlatSpec with Matchers with MockFactory{
   }
 
 
+  it should "keep a .img that an update changed while publishing, and ask for another publish" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val liveNode = buildFrameworkNode("fw1")
+    val read = buildFrameworkNode("fw1.img", "FrameworkImage")
+    read.getMetadata.put("versionKey", "v1")
+    val edited = buildFrameworkNode("fw1.img", "FrameworkImage")
+    edited.getMetadata.put("versionKey", "v2")
+    // First read (what is promoted) sees v1; the check before deleting sees the concurrent update's v2.
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(Future(read)).once()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(Future(edited)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1", *, *).returns(Future(liveNode)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(new util.ArrayList[Node]())).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => Future(n))
+    // graphDB.deleteNode is intentionally left un-stubbed: the edited .img must not be deleted.
+
+    val e = intercept[ClientException](Await.result(FrameworkManager.publishFramework(publishRequest(), "fw1"), 10.seconds))
+    e.getErrCode shouldBe "ERR_FRAMEWORK_EDITED_DURING_PUBLISH"
+  }
+
+  it should "not delete a .img that an update created while publishing a framework that had none" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val liveNode = buildFrameworkNode("fw1")
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(notFoundFailure()).once()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(Future(buildFrameworkNode("fw1.img", "FrameworkImage"))).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1", *, *).returns(Future(liveNode)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(new util.ArrayList[Node]())).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => Future(n))
+    // graphDB.deleteNode is intentionally left un-stubbed.
+
+    Await.result(FrameworkManager.publishFramework(publishRequest(), "fw1"), 10.seconds)
+  }
+
   "FrameworkManager.getCompleteMetadata" should "exclude a Retired child from childHierarchy, keeping active children" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
 

@@ -170,17 +170,31 @@ public class HtmlSanitizer {
      */
     public static String sanitizeUrl(String fieldName, String value) {
         if (StringUtils.isBlank(value)) return value;
+        String url = decodeUrlEntities(value);
+        url = url.replace("\"", "%22").replace("<", "%3C").replace(">", "%3E");
+        // Browsers ignore whitespace and control characters inside a scheme ("java\tscript:").
+        String scheme = url.replaceAll("[\\x00-\\x20\\x7F]", "").toLowerCase(Locale.ROOT);
+        if (UNSAFE_SCHEME.matcher(scheme).find() && !SAFE_DATA_MEDIA.matcher(scheme).find())
+            throw new ClientException(ERR_INVALID_URL, "Invalid URL in '" + fieldName + "': this URL scheme is not allowed.");
+        return url;
+    }
+
+    /**
+     * Undoes HTML encoding in a URL, decoding only complete entities that end in {@code ;}
+     * ({@code &amp;}, {@code &#61;}), repeatedly, so a value the HTML sanitizer stored encoded, even
+     * twice, comes back as the original URL. A bare {@code &copy=} query parameter is left alone.
+     *
+     * @param value the URL; may be null or blank
+     * @return the URL with complete HTML entities decoded
+     */
+    public static String decodeUrlEntities(String value) {
+        if (StringUtils.isBlank(value)) return value;
         String url = value;
         for (int pass = 0; pass < MAX_STRICT_PASSES; pass++) {
             String decoded = decodeCompleteEntities(url);
             if (decoded.equals(url)) break;
             url = decoded;
         }
-        url = url.replace("\"", "%22").replace("<", "%3C").replace(">", "%3E");
-        // Browsers ignore whitespace and control characters inside a scheme ("java\tscript:").
-        String scheme = url.replaceAll("[\\x00-\\x20\\x7F]", "").toLowerCase(Locale.ROOT);
-        if (UNSAFE_SCHEME.matcher(scheme).find() && !SAFE_DATA_MEDIA.matcher(scheme).find())
-            throw new ClientException(ERR_INVALID_URL, "Invalid URL in '" + fieldName + "': this URL scheme is not allowed.");
         return url;
     }
 

@@ -69,6 +69,20 @@ class TermSheetReaderTest extends FlatSpec with Matchers {
     rows.head.description shouldBe "desc"
   }
 
+  it should "read names and descriptions in the form a save stores them, with markup stripped" in {
+    val file = csvFile(rows = List(dataRow("competency", "<b>Hand Hygiene</b>", "", "", "Wash <i>well</i> & dry")))
+    val rows = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess].rows
+    rows.head.name shouldBe "Hand Hygiene"
+    rows.head.description shouldBe "Wash well & dry"
+  }
+
+  it should "leave ordinary names and descriptions exactly as typed" in {
+    val file = csvFile(rows = List(dataRow("competency", "Tom & Jerry's \"Notes\" <3", "", "", "a < b, C++")))
+    val rows = TermSheetReader.read(file, "terms.csv").asInstanceOf[TermSheetReader.ParseSuccess].rows
+    rows.head.name shouldBe "Tom & Jerry's \"Notes\" <3"
+    rows.head.description shouldBe "a < b, C++"
+  }
+
   it should "fail with ERR_MISSING_HEADER when a required header is absent" in {
     val incomplete = List("Category", "Name", "Code", "Associated Terms") // "Description" missing
     val file = csvFile(headers = incomplete, rows = List(List("competency", "CM1", "cm1", "")))

@@ -645,11 +645,13 @@ object AssessmentV5Manager {
           val mediaData: util.Map[String, AnyRef] = media.asScala.toList.filter(map => StringUtils.equalsIgnoreCase(value, map.getOrElse("id", "").asInstanceOf[String])).flatten.toMap.asJava
           val src = mediaData.getOrDefault("src", "").asInstanceOf[String]
           val thumbnail = mediaData.getOrDefault("thumbnail", "").asInstanceOf[String]
-          // Stored plain text is not HTML-encoded, so escape it here, where it goes into HTML attributes.
+          // Escape here, where the values go into HTML attributes. Values saved before URLs were stored as
+          // given may hold HTML encoding (&amp;); decode that first so it isn't encoded twice.
+          val attr = (v: String) => HtmlSanitizer.escapeHtml(HtmlSanitizer.decodeUrlEntities(v))
           val solutionStr = """<video data-asset-variable="media_identifier" width="400" controls="" poster="thumbnail_url"><source type="video/mp4" src="media_source_url"><source type="video/webm" src="media_source_url"></video>"""
-            .replace("media_identifier", HtmlSanitizer.escapeHtml(value))
-            .replace("thumbnail_url", HtmlSanitizer.escapeHtml(thumbnail))
-            .replace("media_source_url", HtmlSanitizer.escapeHtml(src))
+            .replace("media_identifier", attr(value))
+            .replace("thumbnail_url", attr(thumbnail))
+            .replace("media_source_url", attr(src))
           solutionStr
         }
       }

@@ -227,7 +227,49 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
   private def activeTerm(id: String, category: String, code: String, name: String, status: String = "Live", description: String = ""): TermSheetClassifier.ActiveTerm =
     TermSheetClassifier.ActiveTerm(id, category, code, name, description, status)
 
-  "TermSheetClassifier.classifyAndValidate" should "classify a matched row as update, an unmatched row as create, and an unmentioned active term as retire" in {
+  "TermSheetClassifier.classifyAndValidate" should "flag two typed codes that give the same term id as duplicates" in {
+    // "Patient Care" and "patient-care" both become the id fw1_competency_patient-care.
+    val rows = List(sheetRow(0, "competency", "First", "Patient Care"), sheetRow(1, "competency", "Second", "patient-care"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, Nil, Set("competency"))
+    result.valid shouldBe false
+    result.rows.find(_.index == 1).get.errCode shouldBe Some("ERR_DUPLICATE_CODE")
+  }
+
+  it should "match a typed code to the active term whose code gives the same id" in {
+    val active = List(activeTerm("fw1_competency_patient-care", "competency", "patient-care", "Patient Care"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "Patient Care", "Patient Care")), active, Set("competency"))
+    result.valid shouldBe true
+    result.summary("toCreate") shouldBe 0
+    result.summary("unchanged") shouldBe 1
+  }
+
+  it should "reject a typed code that gives the same id as a retired term's code" in {
+    val retired = Set(TermSheetClassifier.normKey("competency", "patient-care"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "New", "Patient Care")), Nil, Set("competency"), retired)
+    result.valid shouldBe false
+    result.rows.head.errCode shouldBe Some("ERR_DUPLICATE_CODE")
+  }
+
+  it should "match a name with markup to the term saved under the plain name" in {
+    val active = List(activeTerm("fw1_competency_hand_hygiene", "competency", "hand_hygiene", "Hand Hygiene"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", List(sheetRow(0, "competency", "<b>Hand Hygiene</b>", "")), active, Set("competency"))
+    result.summary("toCreate") shouldBe 0
+    result.summary("toRetire") shouldBe 0
+    result.summary("matchedByName") shouldBe 1
+  }
+
+  it should "treat a matched term missing its category link as an update, and one with the link as unchanged" in {
+    val unlinked = activeTerm("fw1_competency_cm1", "competency", "cm1", "CM1").copy(categoryLinks = Some(Nil))
+    val linked = activeTerm("fw1_competency_cm2", "competency", "cm2", "CM2").copy(categoryLinks = Some(List("fw1_competency")))
+    val rows = List(sheetRow(0, "competency", "CM1", "cm1"), sheetRow(1, "competency", "CM2", "cm2"))
+    val result = TermSheetClassifier.classifyAndValidate("fw1", rows, List(unlinked, linked), Set("competency"))
+    result.valid shouldBe true
+    result.updates.map(_._1.identifier) shouldBe List("fw1_competency_cm1")
+    result.planUpdates.head.changes.metadata shouldBe List("categories")
+    result.summary("unchanged") shouldBe 1
+  }
+
+  it should "classify a matched row as update, an unmatched row as create, and an unmentioned active term as retire" in {
     val active = List(activeTerm("fw1_competency_cm1", "competency", "cm1", "Old CM1"), activeTerm("fw1_competency_cm2", "competency", "cm2", "CM2"))
     val rows = List(sheetRow(0, "competency", "New CM1", "cm1"), sheetRow(1, "competency", "CM3", "cm3"))
     val result = TermSheetClassifier.classifyAndValidate("fw1", rows, active, Set("competency"))
@@ -1217,6 +1259,48 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     order.count(_ == "retire") shouldBe 1
     order.indexOf("create") should be < order.indexOf("associate")
     order.lastIndexOf("associate") should be < order.indexOf("retire")
+  }
+
+  it should "add the missing category link when re-committing a term whose link failed to save" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubFrameworkNode(graphDB, "Draft", List("cat_competency"))
+    val catNode = categoryInstanceNodeWithCode("cat_competency", "competency")
+    // Created, but its link from fw1_competency was never saved: found by its id only.
+    val orphan = termNodeWithCategory("fw1_competency_cm1", "competency", "cm1", "CM1", "Live")
+    orphan.setInRelations(new util.ArrayList[Relation]())
+    stubGetNodeByUniqueIds(graphDB, categoryInstances = util.Arrays.asList(catNode), activeTerms = util.Arrays.asList(orphan))
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "cat_competency", *, *).returns(Future(catNode)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1_competency_cm1", *, *).returns(Future(termNode("fw1_competency_cm1", "cm1"))).anyNumberOfTimes()
+    // The update checks that the category instance it links from exists.
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1_competency", *, *).returns(Future(categoryInstanceNodeWithCode("fw1_competency", "competency"))).anyNumberOfTimes()
+    (graphDB.checkCyclicLoop _).expects(*, *, *, *).returns(noLoop()).anyNumberOfTimes()
+    val written = mutable.ListBuffer.empty[Node]
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => { written += n; Future(n) }).anyNumberOfTimes()
+    (graphDB.createRelation(_: String, _: java.util.List[java.util.Map[String, AnyRef]])).expects(*, *).returns(Future(new Response())).anyNumberOfTimes()
+    (graphDB.removeRelation(_: String, _: java.util.List[java.util.Map[String, AnyRef]])).expects(*, *).returns(Future(new Response())).anyNumberOfTimes()
+
+    val (file, name) = buildCsvFile(List(List("competency", "CM1", "cm1", "", "")))
+    val response = Await.result(TermBulkManager.bulkCommitTerm(bulkFileRequest("fw1", file, name)), 10.seconds)
+    response.getResponseCode shouldBe ResponseCode.OK
+    response.getResult.get("summary").asInstanceOf[util.Map[String, AnyRef]].get("updated") shouldBe 1
+    val added = written.flatMap(n => Option(n.getAddedRelations).map(_.asScala).getOrElse(Nil))
+    added.exists(r => r.getStartNodeId == "fw1_competency" && r.getEndNodeId == "fw1_competency_cm1") shouldBe true
+  }
+
+  it should "record only category links, not a parent term's, on an active term" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val child = termNodeWithCategory("fw1_competency_cm5", "competency", "cm5", "CM5", "Live")
+    val fromCategory = new Relation("fw1_competency", "hasSequenceMember", "fw1_competency_cm5"); fromCategory.setStartNodeObjectType("CategoryInstance")
+    val fromParent = new Relation("fw1_competency_cm1", "hasSequenceMember", "fw1_competency_cm5"); fromParent.setStartNodeObjectType("Term")
+    child.setInRelations(util.Arrays.asList(fromCategory, fromParent))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(child)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .head.categoryLinks shouldBe Some(List("fw1_competency"))
   }
 
   it should "store a created term under the framework's spelling of its category, not the sheet's" in {

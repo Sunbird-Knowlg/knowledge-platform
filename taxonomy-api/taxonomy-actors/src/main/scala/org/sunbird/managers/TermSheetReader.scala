@@ -2,7 +2,7 @@ package org.sunbird.managers
 
 import org.apache.commons.csv.{CSVFormat, CSVParser, CSVRecord}
 import org.apache.commons.io.FileUtils
-import org.sunbird.common.Platform
+import org.sunbird.common.{HtmlSanitizer, Platform}
 import org.sunbird.common.dto.Request
 import org.sunbird.common.exception.ClientException
 import org.sunbird.utils.CsvUtil
@@ -210,7 +210,10 @@ object TermSheetReader {
             if (suspiciousCode) List(RowIssue("WARN_SUSPICIOUS_CODE_FORMAT",
               s"Code '$code' looks numeric; the original text may have been altered by spreadsheet auto-formatting.", Some(code)))
             else Nil
-          rowsBuf += SheetRow(keptCount, category, name, code, description, assocList, assocErrors, rowWarnings)
+          // Saving runs names and descriptions through the plain-text sanitizer, so compare them in that form;
+          // otherwise a name with markup never matches its stored term and shows as a change on every upload.
+          rowsBuf += SheetRow(keptCount, category, unicodeTrim(HtmlSanitizer.sanitizeStrict(name)), code,
+            unicodeTrim(HtmlSanitizer.sanitizeStrict(description)), assocList, assocErrors, rowWarnings)
           keptCount += 1
           if (keptCount > maxRows) {
             failure = Some(ParseFailure("ERR_TOO_MANY_ROWS", s"row limit $maxRows exceeded"))

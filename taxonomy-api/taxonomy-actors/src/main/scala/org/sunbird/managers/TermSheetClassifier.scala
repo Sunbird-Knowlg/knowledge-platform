@@ -1,5 +1,6 @@
 package org.sunbird.managers
 
+import org.apache.commons.lang3.StringUtils
 import org.sunbird.common.dto.{Response, ResponseHandler}
 import org.sunbird.common.exception.ResponseCode
 import org.sunbird.utils.taxonomy.TaxonomyUtil
@@ -17,7 +18,21 @@ import scala.jdk.CollectionConverters._
  */
 object TermSheetClassifier {
 
-  case class ActiveTerm(identifier: String, category: String, code: String, name: String, description: String, status: String, associations: List[String] = Nil)
+  // categoryLinks: ids of the category instances linking to the term (hasSequenceMember), when read from the
+  // graph; None when not known, which is treated as linked.
+  case class ActiveTerm(identifier: String, category: String, code: String, name: String, description: String, status: String,
+                        associations: List[String] = Nil, categoryLinks: Option[List[String]] = None)
+
+  /**
+   * True when the graph shows the term isn't linked from this framework's category instance, e.g. because the
+   * link failed to save after the term itself was created. Such a term is still found by its id, so a re-upload
+   * matches it and must add the link instead of treating the row as unchanged.
+   */
+  private[managers] def missingCategoryLink(frameworkId: String, term: ActiveTerm): Boolean =
+    term.categoryLinks.exists { links =>
+      val expected = TaxonomyUtil.generateIdentifier(frameworkId, term.category)
+      !links.exists(id => StringUtils.equalsIgnoreCase(id.replace(".img", ""), expected))
+    }
 
   private[managers] case class RowIssue(code: String, msg: String, token: Option[String] = None)
 
@@ -44,8 +59,10 @@ object TermSheetClassifier {
                                                       // ClassificationResults in tests keep compiling unmodified.
                                                       fileWarnings: List[RowIssue] = Nil)
 
+  // Codes are compared in the slug form the term's id is built from, so `Patient Care` and `patient-care`,
+  // which would get the same id, count as the same code everywhere a code is matched.
   private[managers] def normKey(category: String, code: String): (String, String) =
-    (category.trim.toLowerCase(Locale.ROOT), code.trim.toLowerCase(Locale.ROOT))
+    (category.trim.toLowerCase(Locale.ROOT), TermCodeGenerator.slugKey(code.trim))
 
   private[managers] def classifyAndValidate(frameworkId: String, uploadedRows: List[TermSheetReader.SheetRow],
                                              activeTerms: List[ActiveTerm], attachedCategories: Set[String],
@@ -160,7 +177,8 @@ object TermSheetClassifier {
       case (p, ids, _) if p.rowType == "update" && p.errors.isEmpty => (p.matched.get, p.row, ids)
     }
     def changes(term: ActiveTerm, row: TermSheetReader.SheetRow, ids: List[String]): Boolean =
-      row.name != term.name || row.description != term.description || ids.toSet != term.associations.toSet
+      row.name != term.name || row.description != term.description || ids.toSet != term.associations.toSet ||
+        missingCategoryLink(frameworkId, term)
     val updates: List[(ActiveTerm, TermSheetReader.SheetRow, List[String])] = matchedRows.filter { case (t, r, ids) => changes(t, r, ids) }
     val unchangedIndices: Set[Int] = matchedRows.filterNot { case (t, r, ids) => changes(t, r, ids) }.map(_._2.index).toSet
 
@@ -244,7 +262,8 @@ object TermSheetClassifier {
     val planUpdates = updates.map { case (term, row, ids) =>
       val metaChanges = List(
         if (row.name != term.name) Some("name") else None,
-        if (row.description != term.description) Some("description") else None
+        if (row.description != term.description) Some("description") else None,
+        if (missingCategoryLink(frameworkId, term)) Some("categories") else None
       ).flatten
       val rowTokenById: Map[String, String] = ids.zip(tokensByIndex.getOrElse(row.index, Nil)).toMap
       val existingIds = term.associations.toSet

@@ -15,7 +15,7 @@ import org.sunbird.graph.utils.NodeUtil
 import org.sunbird.graph.utils.NodeUtil.{convertJsonProperties, handleKeyNames}
 
 import java.util
-import java.util.{Collections, Optional}
+import java.util.{Collections, Objects, Optional}
 import java.util.concurrent.{CompletionException, Executors}
 import scala.jdk.CollectionConverters._
 import scala.concurrent.{ExecutionContext, Future}
@@ -81,8 +81,20 @@ object FrameworkManager {
         updateReq.getContext.put(Constants.IDENTIFIER, frameworkId)
         updateReq.getContext.put("versioning", "disabled") // update the live node directly, never re-clone .img
         updateReq.setRequest(updateMetadata)
+        // Delete only the .img this publish promoted. An update made while publishing changes its versionKey,
+        // or creates a .img where there was none; that edit stays for the next publish instead of being lost.
         DataNode.update(updateReq).flatMap { updatedLive =>
-          deleteImageNodeIfExists(graphId, frameworkId).map(_ => updatedLive)
+          imgNodeOpt match {
+            case None => Future(updatedLive)
+            case Some(promoted) =>
+              getOptionalNode(graphId, frameworkId + IMAGE_SUFFIX).flatMap {
+                case Some(current) if !Objects.equals(current.getMetadata.get("versionKey"), promoted.getMetadata.get("versionKey")) =>
+                  Future.failed(new ClientException("ERR_FRAMEWORK_EDITED_DURING_PUBLISH",
+                    s"Framework '$frameworkId' was edited while it was being published; publish it again to include that edit."))
+                case Some(_) => deleteImageNodeIfExists(graphId, frameworkId).map(_ => updatedLive)
+                case None => Future(updatedLive)
+              }
+          }
         }
       }
     }
