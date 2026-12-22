@@ -324,6 +324,20 @@ class FrameworkManagerTest extends FlatSpec with Matchers with MockFactory{
   }
 
 
+  it should "refuse to publish a retired framework, so a publish can't undo a retirement" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val retired = buildFrameworkNode("fw1")
+    retired.getMetadata.put("status", "Retired")
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(notFoundFailure()).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1", *, *).returns(Future(retired)).anyNumberOfTimes()
+    // graphDB.upsertNode / deleteNode are intentionally left un-stubbed: nothing may be written.
+
+    val e = intercept[ClientException](Await.result(FrameworkManager.publishFramework(publishRequest(), "fw1"), 10.seconds))
+    e.getErrCode shouldBe "ERR_FRAMEWORK_RETIRED"
+  }
+
   it should "keep a .img that an update changed while publishing, and ask for another publish" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]

@@ -475,6 +475,34 @@ class FrameworkActorTest extends BaseSpec with MockFactory {
     assert("Live".equals(response.get("status")))
   }
 
+  it should "not write the hierarchy back when the framework is retired while it is being published" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val node = getPublishChannelNode()
+    val liveNode = getValidNode()
+    val retired = getValidNode()
+    retired.getMetadata.put("status", "Retired")
+    // The retire lands after publish has written the node: reads before that see it unretired.
+    var promoted = false
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "sunbird", *, *).returns(Future(node)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test.img", *, *).returns(notFoundFailure()).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "framework_test", *, *)
+      .onCall((_: String, _: String, _: Boolean, _: Request) => Future(if (promoted) retired else liveNode)).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, _: Node, _: Request) => { promoted = true; Future(liveNode) }).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(new util.ArrayList[Node]())).anyNumberOfTimes()
+    (graphDB.getSubGraph(_: String, _: String, _: Int)).expects(*, *, *).returns(Future(getSubGraphData())).anyNumberOfTimes()
+    // graphDB.saveExternalProps is intentionally left un-stubbed: the hierarchy must not be written.
+
+    val request = getFrameworkRequest()
+    request.getContext.put(Constants.IDENTIFIER, "framework_test")
+    request.putAll(mutable.Map[String, AnyRef](Constants.IDENTIFIER -> "framework_test", "channel" -> "sunbird").asJava)
+    request.setOperation(Constants.PUBLISH_FRAMEWORK)
+    val response = callActor(request, Props(new FrameworkActor()))
+    assert("failed".equals(response.getParams.getStatus))
+    assert("ERR_FRAMEWORK_RETIRED".equals(response.getParams.getErr))
+  }
+
   it should "return success response for 'publishFramework' when context schemaName is competencyframework" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]

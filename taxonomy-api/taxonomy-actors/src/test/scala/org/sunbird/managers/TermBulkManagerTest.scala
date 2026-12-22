@@ -28,6 +28,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB)
 
     val framework = new Node()
     framework.setIdentifier("ncf")
@@ -47,10 +48,77 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     assert(result.get("errCode") == "ERR_INVALID_TERM")
   }
 
+  it should "fail a row whose term belongs to another framework, without writing it" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB)
+    // ncf_extra's term: its id starts with "ncf_" but is neither linked from nor built from framework ncf.
+    val foreign = termNode("ncf_extra_board_cm1", "cm1")
+    foreign.setInRelations(util.Arrays.asList(new Relation("ncf_extra_board", "hasSequenceMember", "ncf_extra_board_cm1")))
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf_extra_board_cm1", *, *).returns(Future(foreign)).anyNumberOfTimes()
+    // graphDB.upsertNode is intentionally left un-stubbed: nothing may be written.
+
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_extra_board_cm1", "description" -> "x"))
+    val result = Await.result(TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)), 10.seconds)
+      .getResult.get("results").asInstanceOf[util.List[util.Map[String, AnyRef]]].get(0)
+    result.get("status") shouldBe "FAILED"
+    result.get("errCode") shouldBe "ERR_TERM_NOT_IN_FRAMEWORK"
+  }
+
+  it should "require a framework" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_board_cm1", "description" -> "x"))
+    val e = intercept[ClientException](TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows, framework = null)))
+    e.getErrCode shouldBe "ERR_INVALID_FRAMEWORK_ID"
+  }
+
+  it should "reject the request before writing anything when a row is not a term with an identifier" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_board_cm1", "description" -> "x"))
+    rows.add(null)
+    val e = intercept[ClientException](TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)))
+    e.getErrCode shouldBe "ERR_INVALID_TERM_REQUEST"
+  }
+
+  it should "reject a row whose identifier isn't text, before writing anything" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_board_cm1", "description" -> "x"))
+    rows.add(updateRow("ignored", "description" -> "y")); rows.get(1).put("identifier", Integer.valueOf(123))
+    val e = intercept[ClientException](TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)))
+    e.getErrCode shouldBe "ERR_INVALID_TERM_REQUEST"
+  }
+
+  it should "reject a row that changes the term's category or hierarchy links" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    Seq("category" -> "medium", "parents" -> new util.ArrayList[AnyRef](), "categories" -> new util.ArrayList[AnyRef]()).foreach { case (k, v) =>
+      val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+      rows.add(updateRow("ncf_board_cm1", k -> v))
+      val e = intercept[ClientException](TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)))
+      e.getErrCode shouldBe "ERR_INVALID_TERM_REQUEST"
+    }
+  }
+
+  it should "refuse to update terms of a framework in review" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB, status = "Review")
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_board_cm1", "description" -> "x"))
+    val e = intercept[ClientException](Await.result(TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)), 10.seconds))
+    e.getErrCode shouldBe "ERR_FRAMEWORK_REVIEW_IN_PROGRESS"
+  }
+
   it should "aggregate per-row results, reporting RESOURCE_NOT_FOUND for an identifier that doesn't resolve" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB)
 
     val validNode = termNode("ncf_board_cm1", "cm1")
     (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf_board_cm1", *, *).returns(Future(validNode)).anyNumberOfTimes()
@@ -77,6 +145,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB)
 
     val dbNode = termNode("ncf_board_cm1", "cm1")
     dbNode.setOutRelations(util.Arrays.asList(associationRelation("ncf_board_cm1", "ncf_board_sk1"), associationRelation("ncf_board_cm1", "ncf_board_sk2")))
@@ -174,12 +243,21 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     }
   }
 
-  private def bulkUpdateRequest(terms: util.List[util.Map[String, AnyRef]]): Request = {
+  private def bulkUpdateRequest(terms: util.List[util.Map[String, AnyRef]], framework: String = "ncf"): Request = {
     val request = new Request()
     request.setContext(context())
     request.setObjectType("Term")
+    if (framework != null) request.put("framework", framework)
     request.put("terms", terms)
     request
+  }
+
+  // Framework "ncf", editable, for the bulk update tests; its terms are ncf_board_<code>.
+  private def stubEditableNcf(graphDB: GraphService, status: String = "Draft"): Unit = {
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf.img", *, *).returns(notFoundFailure()).anyNumberOfTimes()
+    val fw = new Node(); fw.setIdentifier("ncf"); fw.setNodeType("DATA_NODE"); fw.setObjectType("Framework")
+    fw.setMetadata(new util.HashMap[String, AnyRef]() { { put("status", status) } })
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf", *, *).returns(Future(fw)).anyNumberOfTimes()
   }
 
   private def updateRow(identifier: String, fields: (String, AnyRef)*): util.Map[String, AnyRef] = {
