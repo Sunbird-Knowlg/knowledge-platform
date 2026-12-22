@@ -87,17 +87,25 @@ public class SearchAsyncOperations {
         JanusGraphTransaction tx = graph.newTransaction();
         TelemetryManager.log("JanusGraph Transaction Initialized. | [Graph Id: " + graphId + "]");
 
-        Iterator<JanusGraphVertex> vertexIter = tx.query()
-                .has(SystemProperties.IL_UNIQUE_ID.name(), identifier)
-                .has("graphId", graphId)
-                .vertices().iterator();
+        // The caller only gets the transaction back on success, so close it here on every other path;
+        // otherwise each lookup of a missing node leaves a transaction open.
+        try {
+            Iterator<JanusGraphVertex> vertexIter = tx.query()
+                    .has(SystemProperties.IL_UNIQUE_ID.name(), identifier)
+                    .has("graphId", graphId)
+                    .vertices().iterator();
 
-        if (!vertexIter.hasNext()) {
-            throw new ResourceNotFoundException(DACErrorCodeConstants.NOT_FOUND.name(),
-                    "Node not found with id: " + identifier + " | ['" + operationName + "' Operation Failed.]");
+            if (!vertexIter.hasNext()) {
+                throw new ResourceNotFoundException(DACErrorCodeConstants.NOT_FOUND.name(),
+                        "Node not found with id: " + identifier + " | ['" + operationName + "' Operation Failed.]");
+            }
+
+            return new VertexWithTransaction(vertexIter.next(), tx);
+        } catch (RuntimeException e) {
+            if (tx.isOpen())
+                tx.rollback();
+            throw e;
         }
-
-        return new VertexWithTransaction(vertexIter.next(), tx);
     }
 
     /**
