@@ -11,6 +11,7 @@ import scala.concurrent.duration.Duration;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,6 +63,9 @@ public class SubsetOfSearchTest extends BaseSearchTest {
         dto.setProperties(properties);
         dto.setLimit(100);
         dto.setOperation(SearchConstants.SEARCH_OPERATION_AND);
+        // The default sort is on name and lastUpdatedOn, which these documents don't have; when no other
+        // suite has indexed them first, the search fails with "No mapping found ... to sort on".
+        dto.setSortBy(Collections.singletonMap("identifier", "asc"));
         Map<String, Object> result = Await.result(processor.processSearch(dto, true), AWAIT_TIMEOUT);
         Set<String> ids = new TreeSet<>();
         for (Object row : (List<?>) result.get("results")) ids.add((String) ((Map<?, ?>) row).get("identifier"));
@@ -76,6 +80,25 @@ public class SubsetOfSearchTest extends BaseSearchTest {
 
         Assert.assertEquals(new TreeSet<>(Arrays.asList("do_only_s1", "do_s1_s2", "do_s1_s2_s3", "do_upper_s1")),
                 search(properties));
+    }
+
+    @Test
+    public void matchesValuesRegardlessOfTheirCase() throws Exception {
+        List<Map> properties = new ArrayList<>();
+        properties.add(property("skill", SearchConstants.SEARCH_OPERATION_SUBSET_OF, Arrays.asList("S1")));
+        properties.add(property("competencyFramework", SearchConstants.SEARCH_OPERATION_EQUAL, Arrays.asList("fw_a")));
+
+        Assert.assertEquals(new TreeSet<>(Arrays.asList("do_only_s1", "do_upper_s1")), search(properties));
+    }
+
+    @Test
+    public void doesNotLetARepeatedValueCountTwice() throws Exception {
+        // ["s1", "s1"] must not let do_s1_s4 through: s4 is not in the list.
+        List<Map> properties = new ArrayList<>();
+        properties.add(property("skill", SearchConstants.SEARCH_OPERATION_SUBSET_OF, Arrays.asList("s1", "s1", "S1")));
+        properties.add(property("competencyFramework", SearchConstants.SEARCH_OPERATION_EQUAL, Arrays.asList("fw_a")));
+
+        Assert.assertEquals(new TreeSet<>(Arrays.asList("do_only_s1", "do_upper_s1")), search(properties));
     }
 
     @Test

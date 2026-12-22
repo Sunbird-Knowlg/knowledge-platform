@@ -68,8 +68,12 @@ object FrameworkManager {
         assertObjectType(request.getContext.getOrDefault("objectType", "").asInstanceOf[String], liveNode.getObjectType, frameworkId)
         val currentVersion: Int = Option(liveNode.getMetadata.get("version"))
           .map(_.asInstanceOf[Number].intValue()).getOrElse(0)
-        val updateMetadata: util.Map[String, AnyRef] =
-          imgNodeOpt.map(filteredImageMetadata).getOrElse(new util.HashMap[String, AnyRef]())
+        // The graph read hands back object-typed fields (e.g. translations) as JSON strings, and the update
+        // below validates them against the schema as objects, so turn them back into maps first.
+        val schemaName = Option(liveNode.getObjectType).getOrElse("").toLowerCase.replace("image", "")
+        val updateMetadata: util.Map[String, AnyRef] = imgNodeOpt
+          .map(img => filteredImageMetadata(DefinitionNode.resetJsonProperties(img, graphId, schemaVersion, schemaName)))
+          .getOrElse(new util.HashMap[String, AnyRef]())
         updateMetadata.put("version", Integer.valueOf(currentVersion + 1)) // business publish-counter, not Constants.VERSION
         updateMetadata.put("status", "Live")
 

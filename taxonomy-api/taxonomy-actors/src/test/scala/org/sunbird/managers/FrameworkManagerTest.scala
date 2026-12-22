@@ -241,6 +241,32 @@ class FrameworkManagerTest extends FlatSpec with Matchers with MockFactory{
     assert(!"FrameworkImage".equals(submitted.get("objectType")))
   }
 
+  it should "promote an object field that the graph read returned as a JSON string as an object" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+
+    val liveNode = buildFrameworkNode("fw1")
+    val imgNode = buildFrameworkNode("fw1.img", "FrameworkImage")
+    // The graph stores maps as JSON strings, and the .img comes back from a raw graph read.
+    imgNode.getMetadata.put("translations", """{"hi":"फ्रेमवर्क"}""")
+
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1.img", *, *).returns(Future(imgNode)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1", *, *).returns(Future(liveNode)).anyNumberOfTimes()
+    (graphDB.deleteNode(_: String, _: String, _: Request)).expects(*, "fw1.img", *).returns(Future(true))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(new util.ArrayList[Node]())).anyNumberOfTimes()
+
+    var submitted: util.Map[String, Object] = null
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => {
+      submitted = n.getMetadata
+      Future(n)
+    })
+
+    Await.result(FrameworkManager.publishFramework(publishRequest(), "fw1"), 10.seconds)
+    assert("Live".equals(submitted.get("status")))
+    assert(submitted.get("translations") != null)
+  }
+
   it should "delete .img after a successful promote" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]

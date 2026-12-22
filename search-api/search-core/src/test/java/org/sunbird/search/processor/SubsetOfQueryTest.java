@@ -25,6 +25,20 @@ public class SubsetOfQueryTest {
     }
 
     @Test
+    public void lowercasesAndDeduplicatesTheValues() {
+        String json = processor.getSubsetOfQuery("skill.raw", Arrays.asList("S1", "s1", "s2")).toString();
+        Assert.assertFalse(json, json.contains("\"S1\""));
+        Assert.assertEquals(json, json.indexOf("\"s1\""), json.lastIndexOf("\"s1\""));
+        Assert.assertTrue(json, json.contains("\"s2\""));
+    }
+
+    @Test
+    public void keepsNonStringValuesAsTheyAre() {
+        String json = processor.getSubsetOfQuery("count.raw", Arrays.asList(1, 2)).toString();
+        Assert.assertTrue(json, json.contains("1") && json.contains("2"));
+    }
+
+    @Test
     public void keepsTheFieldNameOutOfTheScriptSource() {
         String hostile = "skill.raw'].size()); return 0; //";
         String json = processor.getSubsetOfQuery(hostile, Arrays.asList("s1")).toString();
