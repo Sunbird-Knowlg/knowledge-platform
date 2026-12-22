@@ -15,6 +15,7 @@ import org.sunbird.utils.taxonomy.TaxonomyUtil
 
 import java.io.File
 import java.util
+import java.util.Locale
 import java.util.concurrent.CompletionException
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
@@ -25,9 +26,13 @@ object TermBulkManager {
   private val ASSOCIATION_RELATION = "associatedTo"
 
 
-  private def commitClassification(request: Request, graphId: String, frameworkId: String, result: TermSheetClassifier.ClassificationResult)
+  private def commitClassification(request: Request, graphId: String, frameworkId: String, attachedCategories: Set[String],
+                                   result: TermSheetClassifier.ClassificationResult)
                                    (implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Response] = {
-    val byCategory: Map[String, List[TermSheetReader.SheetRow]] = result.creates.map(_._1).groupBy(_.category)
+    // The sheet's category is matched to the framework's case-insensitively, but terms are later found by an
+    // exact match on their stored category, so store the framework's own spelling of it.
+    val byCategory: Map[String, List[TermSheetReader.SheetRow]] = result.creates.map(_._1)
+      .groupBy(row => canonicalCategory(attachedCategories, row.category))
 
     val createFutures: Future[List[(TermSheetReader.SheetRow, Either[(String, String), String])]] =
       Future.sequence(byCategory.toList.map { case (category, categoryRows) =>
@@ -134,6 +139,9 @@ object TermBulkManager {
     }
   }
 
+  private[managers] def canonicalCategory(attachedCategories: Set[String], category: String): String =
+    attachedCategories.find(_.equalsIgnoreCase(category.trim)).getOrElse(category)
+
   private def buildAssociateRow(identifier: String, resolvedIdentifiers: List[String], name: Option[String], description: Option[String]): util.Map[String, AnyRef] = {
     val m = new util.HashMap[String, AnyRef]()
     m.put(Constants.IDENTIFIER, identifier)
@@ -227,33 +235,43 @@ object TermBulkManager {
   }
 
   private def queryFrameworkNodes(graphId: String, frameworkId: String, objectTypes: List[String], statusFilter: Filter,
-                                   categories: Option[Set[String]] = None)
+                                   categories: Set[String])
                                   (implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[List[Node]] = {
-    if (categories.exists(_.isEmpty)) Future(List.empty)
+    if (categories.isEmpty) Future(List.empty)
     else {
       val filters = new util.ArrayList[Filter]()
       filters.add(new Filter(SystemProperties.IL_FUNC_OBJECT_TYPE.name(), SearchConditions.OP_IN, objectTypes.asJava))
-      categories.foreach(cats => filters.add(new Filter("category", SearchConditions.OP_IN, new util.ArrayList[String](cats.asJavaCollection))))
+      filters.add(new Filter("category", SearchConditions.OP_IN, new util.ArrayList[String](categories.asJavaCollection)))
       filters.add(statusFilter)
       val mc = MetadataCriterion.create(filters)
       val criteria = new SearchCriteria { { addMetadata(mc); setCountQuery(false); setGraphId(graphId) } }
-      // A term's id is built from its framework, category and code, so rebuilding it tells this framework's
-      // terms apart from another's. A prefix test can't: framework `fw1` would also take `fw1_extra`'s terms.
+      // A term belongs to this framework if the framework's category instance links to it with
+      // hasSequenceMember, which every create path sets and editing the term's code doesn't change, or if
+      // its id is the one built from this framework, its category and its code, for terms that lack the link.
+      // An id prefix can't be used: framework `fw1` would also take framework `fw1_extra`'s terms.
+      val categoryInstanceIds: Set[String] =
+        categories.map(c => TaxonomyUtil.generateIdentifier(frameworkId, c).toLowerCase(Locale.ROOT))
+      def linkedFromCategoryInstance(n: Node): Boolean =
+        Option(n.getInRelations).exists(_.asScala.exists { r =>
+          StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
+            Option(r.getStartNodeId).exists(id => categoryInstanceIds.contains(id.replace(".img", "").toLowerCase(Locale.ROOT)))
+        })
+      def idBuiltFromCode(n: Node): Boolean = {
+        val md = n.getMetadata
+        scala.util.Try(TaxonomyUtil.generateIdentifier(
+          TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
+          Option(md.get("code")).map(_.toString).getOrElse("")))
+          .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
+      }
       oec.graphService.getNodeByUniqueIds(graphId, criteria).map { nodes =>
-        nodes.asScala.filter { n =>
-          val md = n.getMetadata
-          scala.util.Try(TaxonomyUtil.generateIdentifier(
-            TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
-            Option(md.get("code")).map(_.toString).getOrElse("")))
-            .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
-        }.toList
+        nodes.asScala.filter(n => linkedFromCategoryInstance(n) || idBuiltFromCode(n)).toList
       }
     }
   }
 
   private[managers] def fetchActiveTerms(graphId: String, frameworkId: String, categories: Set[String])
                                          (implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[List[TermSheetClassifier.ActiveTerm]] =
-    queryFrameworkNodes(graphId, frameworkId, List("Term"), new Filter("status", SearchConditions.OP_NOT_EQUAL, "Retired"), Some(categories)).map { nodes =>
+    queryFrameworkNodes(graphId, frameworkId, List("Term"), new Filter("status", SearchConditions.OP_NOT_EQUAL, "Retired"), categories).map { nodes =>
       nodes.map { n =>
         val md = n.getMetadata
         TermSheetClassifier.ActiveTerm(
@@ -272,7 +290,7 @@ object TermBulkManager {
 
   private[managers] def fetchRetiredTermKeys(graphId: String, frameworkId: String, categories: Set[String])
                                              (implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Set[(String, String)]] =
-    queryFrameworkNodes(graphId, frameworkId, List("Term"), new Filter("status", SearchConditions.OP_EQUAL, "Retired"), Some(categories)).map { nodes =>
+    queryFrameworkNodes(graphId, frameworkId, List("Term"), new Filter("status", SearchConditions.OP_EQUAL, "Retired"), categories).map { nodes =>
       nodes.map { n =>
         val md = n.getMetadata
         TermSheetClassifier.normKey(md.getOrDefault("category", "").asInstanceOf[String], md.getOrDefault("code", "").asInstanceOf[String])
@@ -337,7 +355,7 @@ object TermBulkManager {
               fetchRetiredTermKeys(graphId, frameworkId, attachedCategories).flatMap { retiredKeys =>
                 val result = TermSheetClassifier.classifyAndValidate(frameworkId, rows, activeTerms, attachedCategories, retiredKeys, skippedHeaderRows)
                 if (!result.valid) Future(TermSheetClassifier.buildCommitFailureResponse(result))
-                else commitClassification(request, graphId, frameworkId, result)
+                else commitClassification(request, graphId, frameworkId, attachedCategories, result)
               }
             }
           }

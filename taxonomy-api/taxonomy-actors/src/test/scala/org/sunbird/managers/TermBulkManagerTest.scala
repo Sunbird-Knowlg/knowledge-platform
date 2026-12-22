@@ -802,7 +802,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
     val inScope = termNodeWithCategory("fw1_competency_cm1", "competency", "cm1", "CM1", "Live")
-    val outOfScope = termNodeWithCategory("otherfw_competency_cm9", "competency", "cm9", "CM9", "Live")
+    val outOfScope = termNodeWithCategory("otherfw_competency_cm9", "competency", "cm9", "CM9", "Live", framework = "otherfw")
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(inScope, outOfScope)))
 
     val result = Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
@@ -815,8 +815,8 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
     val own = termNodeWithCategory("fw1_competency_cm1", "competency", "cm1", "CM1", "Live")
     // Framework `fw1_extra`, same category: its ids also start with "fw1_".
-    val foreign = termNodeWithCategory("fw1_extra_competency_cm9", "competency", "cm9", "CM9", "Live")
-    val foreignRetired = termNodeWithCategory("fw1_extra_competency_cm8", "competency", "cm8", "CM8", "Retired")
+    val foreign = termNodeWithCategory("fw1_extra_competency_cm9", "competency", "cm9", "CM9", "Live", framework = "fw1_extra")
+    val foreignRetired = termNodeWithCategory("fw1_extra_competency_cm8", "competency", "cm8", "CM8", "Retired", framework = "fw1_extra")
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(own, foreign)))
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(foreignRetired)))
 
@@ -825,11 +825,60 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     Await.result(TermBulkManager.fetchRetiredTermKeys("domain", "fw1", Set("competency")), 10.seconds) shouldBe empty
   }
 
+  it should "keep a term whose code was edited after it was created, so its id no longer matches the code" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    // Created as cm1, then updated to code cm2: the id stays fw1_competency_cm1.
+    val edited = termNodeWithCategory("fw1_competency_cm1", "competency", "cm2", "CM", "Live")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(edited)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(t => (t.identifier, t.code)) shouldBe List(("fw1_competency_cm1", "cm2"))
+  }
+
+  it should "keep a term with no link from the category instance when its id is built from this framework" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    // e.g. older data, or a child term linked only from its parent term.
+    val unlinked = termNodeWithCategory("fw1_competency_cm5", "competency", "cm5", "CM5", "Live")
+    unlinked.setInRelations(util.Arrays.asList(new Relation("fw1_competency_cm1", "hasSequenceMember", "fw1_competency_cm5")))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(unlinked)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_cm5")
+  }
+
+  it should "leave out a term with neither a link from this framework's category instance nor an id built from it" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    // fw1_extra's term after its code was edited: the id still starts with "fw1_", the link is fw1_extra's.
+    val foreign = termNodeWithCategory("fw1_extra_competency_cm9", "competency", "cm7", "CM7", "Live", framework = "fw1_extra")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(foreign)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds) shouldBe empty
+  }
+
+  it should "match the category instance link regardless of case or an .img suffix" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val edited = termNodeWithCategory("fw1_competency_cm1", "competency", "cm2", "CM", "Live")
+    edited.setInRelations(util.Arrays.asList(new Relation("FW1_Competency.img", "hasSequenceMember", "fw1_competency_cm1")))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(edited)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_cm1")
+  }
+
   it should "keep a term whose stored code has uppercase or spaces, as its id is the slug of that code" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
     val typed = termNodeWithCategory("fw1_competency_patient-care", "competency", "Patient Care", "Patient Care", "Live")
+    typed.setInRelations(new util.ArrayList[Relation]()) // checks the id match on its own
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(typed)))
 
     Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
@@ -952,7 +1001,9 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     node
   }
 
-  private def termNodeWithCategory(identifier: String, category: String, code: String, name: String, status: String): Node = {
+  // Linked from its framework's category instance, as TermActor and bulk create link every term.
+  private def termNodeWithCategory(identifier: String, category: String, code: String, name: String, status: String,
+                                   framework: String = "fw1"): Node = {
     val node = new Node()
     node.setIdentifier(identifier)
     node.setObjectType("Term")
@@ -961,6 +1012,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
         put("category", category); put("code", code); put("name", name); put("status", status); put("description", "")
       }
     })
+    node.setInRelations(util.Arrays.asList(new Relation(TaxonomyUtil.generateIdentifier(framework, category), "hasSequenceMember", identifier)))
     node
   }
 
@@ -1165,6 +1217,43 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     order.count(_ == "retire") shouldBe 1
     order.indexOf("create") should be < order.indexOf("associate")
     order.lastIndexOf("associate") should be < order.indexOf("retire")
+  }
+
+  it should "store a created term under the framework's spelling of its category, not the sheet's" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubFrameworkNode(graphDB, "Draft", List("cat_competency"))
+
+    val catNode = categoryInstanceNodeWithCode("cat_competency", "competency")
+    stubGetNodeByUniqueIds(graphDB, categoryInstances = util.Arrays.asList(catNode))
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "cat_competency", *, *).returns(Future(catNode)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "fw1_competency", *, *).returns(Future(categoryInstanceNodeWithCode("fw1_competency", "competency"))).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, *, *, *).onCall((_: String, id: String, _: Boolean, _: Request) => Future(termNode(id, id.split("_").last))).anyNumberOfTimes()
+
+    val storedCategories = mutable.ListBuffer.empty[AnyRef]
+    (graphDB.checkCyclicLoop _).expects(*, *, *, *).returns(noLoop()).anyNumberOfTimes()
+    (graphDB.addNode(_: String, _: Node)).expects(*, *).onCall((_: String, n: Node) => {
+      storedCategories += n.getMetadata.get("category")
+      Future(termNode(n.getIdentifier, n.getIdentifier.split("_").last))
+    }).anyNumberOfTimes()
+    (graphDB.createRelation(_: String, _: java.util.List[java.util.Map[String, AnyRef]])).expects(*, *).returns(Future(new Response())).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => Future(n)).anyNumberOfTimes()
+
+    val (file, name) = buildCsvFile(List(
+      List("Competency", "CM3", "cm3", "", ""),
+      List("COMPETENCY", "CM4", "cm4", "", "")
+    ))
+    val response = Await.result(TermBulkManager.bulkCommitTerm(bulkFileRequest("fw1", file, name)), 10.seconds)
+    response.getResponseCode shouldBe ResponseCode.OK
+    response.getResult.get("committed") shouldBe true
+    storedCategories.toList shouldBe List("competency", "competency")
+  }
+
+  it should "resolve a sheet category to the framework's spelling, or keep it when it isn't attached" in {
+    TermBulkManager.canonicalCategory(Set("competency", "gradeLevel"), " GradeLevel ") shouldBe "gradeLevel"
+    TermBulkManager.canonicalCategory(Set("competency"), "Competency") shouldBe "competency"
+    TermBulkManager.canonicalCategory(Set("competency"), "skill") shouldBe "skill"
   }
 
   it should "surface an update-row write failure during the associate phase, aborting before retire ever runs" in {
