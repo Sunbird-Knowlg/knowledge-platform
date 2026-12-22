@@ -180,7 +180,10 @@ object TermBulkManager {
     def associateTerms(rows: util.List[util.Map[String, AnyRef]])(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[util.List[util.Map[String, AnyRef]]] =
     Future.sequence(rows.asScala.zipWithIndex.map { case (row, i) => updateOneRow(row, i) }.toList).map(_.asJava)
 
-  private def updateOneRow(row: util.Map[String, AnyRef], index: Int)(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[util.Map[String, AnyRef]] = {
+  // framework: when set, the row's term must belong to it (the bulk update API). The commit path passes
+  // None: its rows are terms it has just selected or created for its own framework.
+  private def updateOneRow(row: util.Map[String, AnyRef], index: Int, framework: Option[String] = None)
+                          (implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[util.Map[String, AnyRef]] = {
     val identifier = row.getOrDefault(Constants.IDENTIFIER, "").asInstanceOf[String]
     val metadata = new util.HashMap[String, AnyRef](row)
     metadata.remove(Constants.IDENTIFIER)
@@ -210,11 +213,16 @@ object TermBulkManager {
 
     // DataNode.update validates against the stored node's own schema, so declaring "Term" above does not
     // stop an identifier of another type (a Framework, a Content) from being written through this API.
-    val termOnly: Future[Unit] = oec.graphService.getNodeByUniqueId("domain", identifier, false, new Request())
+    val termOnly: Future[Unit] = oec.graphService.getNodeByUniqueId("domain", identifier, framework.isDefined, new Request())
       .recoverWith { case e: CompletionException => Future.failed(e.getCause) }
       .map { node =>
         if (!StringUtils.equalsIgnoreCase(Option(node.getObjectType).getOrElse("").replace("Image", ""), "Term"))
           throw new ClientException("ERR_INVALID_TERM", s"Identifier '$identifier' is not a Term")
+        framework.foreach { fw =>
+          val category = Option(node.getMetadata).flatMap(md => Option(md.get(Constants.CATEGORY))).map(_.toString).getOrElse("")
+          if (!belongsToFramework(fw, node, Set(category)))
+            throw new ClientException("ERR_TERM_NOT_IN_FRAMEWORK", s"Term '$identifier' does not belong to framework '$fw'")
+        }
       }
 
     termOnly.flatMap(_ => DataNode.update(rowRequest)).map { node =>
@@ -233,11 +241,29 @@ object TermBulkManager {
   }
 
   def bulkUpdateTerm(request: Request)(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Response] = {
+    // Scoped to one framework, as the single-term update is, so the identifiers it accepts are that
+    // framework's terms rather than any Term in the graph.
+    val frameworkId = Option(request.getRequest.get(Constants.FRAMEWORK)).map(_.toString.trim).getOrElse("")
+    if (frameworkId.isEmpty) throw new ClientException("ERR_INVALID_FRAMEWORK_ID", "Please provide a valid framework identifier")
     val rows: util.List[util.Map[String, AnyRef]] = request.getRequest.get("terms") match {
       case r: util.List[_] => r.asInstanceOf[util.List[util.Map[String, AnyRef]]]
       case _ => throw new ClientException("ERR_INVALID_TERM_REQUEST", "Invalid Request! Please Provide Valid Request.")
     }
-    Future.sequence(rows.asScala.zipWithIndex.map { case (row, i) => updateOneRow(row, i) }.toList).map { results =>
+    // Check every row before any is written, so a malformed one can't fail the request half-way.
+    if (rows.asScala.exists(row => !row.isInstanceOf[util.Map[_, _]] || (row.get(Constants.IDENTIFIER) match {
+      case id: String => StringUtils.isBlank(id)
+      case _ => true
+    })))
+      throw new ClientException("ERR_INVALID_TERM_REQUEST", "Every term needs an identifier.")
+    // A term's category and hierarchy links decide which framework it belongs to; this update changes a term
+    // within its framework, not where it sits.
+    val placementKeys = List(Constants.CATEGORY, "categories", "parents", "children")
+    rows.asScala.flatMap(row => placementKeys.filter(row.containsKey)).headOption.foreach(key =>
+      throw new ClientException("ERR_INVALID_TERM_REQUEST", s"'$key' can't be changed through the bulk term update."))
+    val graphId = request.getContext.getOrDefault("graph_id", "domain").asInstanceOf[String]
+    FrameworkManager.assertFrameworkEditable(graphId, frameworkId).flatMap { _ =>
+      Future.sequence(rows.asScala.zipWithIndex.map { case (row, i) => updateOneRow(row, i, Some(frameworkId)) }.toList)
+    }.map { results =>
       val resultsJava = results.asJava
       if (results.exists(r => "FAILED".equals(r.get("status"))))
         ResponseHandler.ERROR(ResponseCode.PARTIAL_SUCCESS, ResponseCode.PARTIAL_SUCCESS.name, "Partial Success", "results", resultsJava)
@@ -267,28 +293,34 @@ object TermBulkManager {
       filters.add(statusFilter)
       val mc = MetadataCriterion.create(filters)
       val criteria = new SearchCriteria { { addMetadata(mc); setCountQuery(false); setGraphId(graphId) } }
-      // A term belongs to this framework if the framework's category instance links to it with
-      // hasSequenceMember, which every create path sets and editing the term's code doesn't change, or if
-      // its id is the one built from this framework, its category and its code, for terms that lack the link.
-      // An id prefix can't be used: framework `fw1` would also take framework `fw1_extra`'s terms.
-      val categoryInstanceIds: Set[String] =
-        categories.map(c => TaxonomyUtil.generateIdentifier(frameworkId, c).toLowerCase(Locale.ROOT))
-      def linkedFromCategoryInstance(n: Node): Boolean =
-        Option(n.getInRelations).exists(_.asScala.exists { r =>
-          StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
-            Option(r.getStartNodeId).exists(id => categoryInstanceIds.contains(id.replace(".img", "").toLowerCase(Locale.ROOT)))
-        })
-      def idBuiltFromCode(n: Node): Boolean = {
-        val md = n.getMetadata
-        scala.util.Try(TaxonomyUtil.generateIdentifier(
-          TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
-          Option(md.get("code")).map(_.toString).getOrElse("")))
-          .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
-      }
       oec.graphService.getNodeByUniqueIds(graphId, criteria).map { nodes =>
-        nodes.asScala.filter(n => linkedFromCategoryInstance(n) || idBuiltFromCode(n)).toList
+        nodes.asScala.filter(n => belongsToFramework(frameworkId, n, categories)).toList
       }
     }
+  }
+
+  /**
+   * Whether a term (read with its relations) belongs to the framework, within the given categories: the
+   * framework's category instance links to it with hasSequenceMember, which every create path sets and
+   * editing the term's code doesn't change, or its id is the one built from the framework, its category and
+   * its code, for terms that lack the link. An id prefix can't be used: framework `fw1` would also take
+   * framework `fw1_extra`'s terms.
+   */
+  private[managers] def belongsToFramework(frameworkId: String, n: Node, categories: Set[String]): Boolean = {
+    val categoryInstanceIds: Set[String] =
+      categories.map(c => TaxonomyUtil.generateIdentifier(frameworkId, c).toLowerCase(Locale.ROOT))
+    val linkedFromCategoryInstance = Option(n.getInRelations).exists(_.asScala.exists { r =>
+      StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
+        Option(r.getStartNodeId).exists(id => categoryInstanceIds.contains(id.replace(".img", "").toLowerCase(Locale.ROOT)))
+    })
+    lazy val idBuiltFromCode = {
+      val md = n.getMetadata
+      scala.util.Try(TaxonomyUtil.generateIdentifier(
+        TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
+        Option(md.get("code")).map(_.toString).getOrElse("")))
+        .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
+    }
+    linkedFromCategoryInstance || idBuiltFromCode
   }
 
   private[managers] def fetchActiveTerms(graphId: String, frameworkId: String, categories: Set[String])

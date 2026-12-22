@@ -18,6 +18,7 @@ import org.sunbird.utils.taxonomy.RequestUtil
 
 import java.util
 import javax.inject.Inject
+import java.util.concurrent.CompletionException
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 
@@ -219,7 +220,13 @@ class FrameworkActor @Inject()(implicit oec: OntologyEngineContext) extends Base
             getFrameworkReq.getContext.put(Constants.VERSION, request.getContext.getOrDefault(Constants.VERSION, Constants.FRAMEWORK_SCHEMA_VERSION))
             getFrameworkReq.put(Constants.IDENTIFIER, frameworkId)
             val subGraph: Future[SubGraph] = DataSubGraph.read(getFrameworkReq)
-            subGraph.flatMap(data => {
+            // A retire that lands while this publish runs clears the stored hierarchy; check again just before
+            // writing it, so this publish doesn't put the retired framework's hierarchy back for readers.
+            val graphId = request.getContext.getOrDefault("graph_id", "domain").asInstanceOf[String]
+            subGraph.flatMap(data => oec.graphService.getNodeByUniqueId(graphId, frameworkId, false, new Request())
+              .recoverWith { case e: CompletionException => Future.failed(e.getCause) }
+              .map(current => { FrameworkManager.assertNotRetired(current, frameworkId); data }))
+              .flatMap(data => {
               val frameworkHierarchy = FrameworkManager.getCompleteMetadata(frameworkId, data, true)
               CategoryCache.setFramework(frameworkId, frameworkHierarchy)
               val hierarchy = ScalaJsonUtils.serialize(frameworkHierarchy)

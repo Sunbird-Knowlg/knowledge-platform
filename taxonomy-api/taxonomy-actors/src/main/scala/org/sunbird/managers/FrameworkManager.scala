@@ -66,6 +66,8 @@ object FrameworkManager {
     getOptionalNode(graphId, frameworkId + IMAGE_SUFFIX).flatMap { imgNodeOpt =>
       oec.graphService.getNodeByUniqueId(graphId, frameworkId, true, new Request(request)).flatMap { liveNode =>
         assertObjectType(request.getContext.getOrDefault("objectType", "").asInstanceOf[String], liveNode.getObjectType, frameworkId)
+        // Publishing writes status Live, which would undo a retirement.
+        assertNotRetired(liveNode, frameworkId)
         val currentVersion: Int = Option(liveNode.getMetadata.get("version"))
           .map(_.asInstanceOf[Number].intValue()).getOrElse(0)
         // The graph read hands back object-typed fields (e.g. translations) as JSON strings, and the update
@@ -100,6 +102,10 @@ object FrameworkManager {
     }
   }
 
+  def assertNotRetired(node: Node, frameworkId: String): Unit =
+    if (StringUtils.equalsIgnoreCase("Retired", Option(node.getMetadata).map(_.get("status")).map(String.valueOf).orNull))
+      throw new ClientException("ERR_FRAMEWORK_RETIRED", s"Framework '$frameworkId' is retired and can't be published")
+
   def getLiveEditNode(graphId: String, frameworkId: String)(implicit oec: OntologyEngineContext, ec: ExecutionContext): Future[Node] = {
     getOptionalNode(graphId, frameworkId + IMAGE_SUFFIX).flatMap {
       case Some(imgNode) => Future(imgNode)
@@ -123,7 +129,7 @@ object FrameworkManager {
     getLiveEditNode(graphId, frameworkId).map { node =>
       val status = node.getMetadata.getOrDefault("status", "").asInstanceOf[String]
       if (FRAMEWORK_EDIT_BLOCKED_STATUSES.contains(status))
-        throw new ClientException("ERR_FRAMEWORK_REVIEW_IN_PROGRESS", s"Cannot validate/commit terms: framework is in '$status'")
+        throw new ClientException("ERR_FRAMEWORK_REVIEW_IN_PROGRESS", s"Terms can't be changed while the framework is in '$status'")
       node
     }
 
