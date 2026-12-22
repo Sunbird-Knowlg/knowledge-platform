@@ -67,24 +67,34 @@ object TermBulkManager {
         val createAssocRows: List[util.Map[String, AnyRef]] = result.creates.flatMap { case (row, ids) =>
           createIdByRowIndex.get(row.index).map(id => buildAssociateRow(id, ids, None, None))
         }
-        val updateAssocRows: List[util.Map[String, AnyRef]] = result.updates.map { case (term, row, ids) =>
-          val assocRow = buildAssociateRow(term.identifier, ids,
-            if (row.name != term.name) Some(row.name) else None,
-            if (row.description != term.description) Some(row.description) else None)
-          // Restore a missing link from the category instance. The update replaces the term's category links
-          // with this list, so the ones it already has are sent too.
-          if (TermSheetClassifier.missingCategoryLink(frameworkId, term)) {
-            val links = (term.categoryLinks.getOrElse(Nil) :+ TaxonomyUtil.generateIdentifier(frameworkId, term.category)).distinct
-            assocRow.put("categories", new util.ArrayList[util.Map[String, AnyRef]](links.map { id =>
-              val link = new util.HashMap[String, AnyRef](); link.put("identifier", id); link: util.Map[String, AnyRef]
-            }.asJava))
-          }
-          assocRow
-        }
-        val combinedRows: util.List[util.Map[String, AnyRef]] = (createAssocRows ++ updateAssocRows).asJava
+        // A term whose category link failed to save gets it back, placed after the category's current members
+        // as a create would be. Read after the creates above, so their positions are counted.
+        val unlinkedByCategory: Map[String, List[TermSheetClassifier.ActiveTerm]] = result.updates.map(_._1)
+          .filter(TermSheetClassifier.missingCategoryLink).groupBy(t => canonicalCategory(attachedCategories, t.category))
+        val restoredLinks: Future[Map[String, util.Map[String, AnyRef]]] =
+          Future.sequence(unlinkedByCategory.toList.map { case (category, terms) =>
+            validateCategoryInstance(frameworkId, category).map { categoryNode =>
+              val start: Int = TaxonomyUtil.getNextSequenceIndex(categoryNode)
+              terms.zipWithIndex.map { case (term, i) =>
+                val link = new util.HashMap[String, AnyRef]()
+                link.put("identifier", categoryNode.getIdentifier)
+                link.put("index", Integer.valueOf(start + i))
+                term.identifier -> (link: util.Map[String, AnyRef])
+              }
+            }
+          }).map(_.flatten.toMap)
 
-        val associateFuture: Future[util.List[util.Map[String, AnyRef]]] =
+        val associateFuture: Future[util.List[util.Map[String, AnyRef]]] = restoredLinks.flatMap { links =>
+          val updateAssocRows: List[util.Map[String, AnyRef]] = result.updates.map { case (term, row, ids) =>
+            val assocRow = buildAssociateRow(term.identifier, ids,
+              if (row.name != term.name) Some(row.name) else None,
+              if (row.description != term.description) Some(row.description) else None)
+            links.get(term.identifier).foreach(link => assocRow.put("categories", new util.ArrayList[util.Map[String, AnyRef]](util.Arrays.asList(link))))
+            assocRow
+          }
+          val combinedRows: util.List[util.Map[String, AnyRef]] = (createAssocRows ++ updateAssocRows).asJava
           if (combinedRows.isEmpty) Future(new util.ArrayList[util.Map[String, AnyRef]]()) else associateTerms(combinedRows)
+        }
 
         val identifierToRowIndex: Map[String, Int] =
           createIdByRowIndex.map { case (idx, id) => id -> idx } ++
@@ -296,11 +306,7 @@ object TermBulkManager {
           associations = Option(n.getOutRelations).map(_.asScala
             .filter(r => StringUtils.equals(r.getRelationType, ASSOCIATION_RELATION))
             .map(_.getEndNodeId).toList).getOrElse(Nil),
-          categoryLinks = Some(Option(n.getInRelations).map(_.asScala
-            .filter(r => StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
-              // a parent term's link has the same type; only links from a category (instance) count
-              Option(r.getStartNodeObjectType).filter(_.nonEmpty).forall(t => Set("categoryinstance", "category").contains(t.replace("Image", "").toLowerCase(Locale.ROOT))))
-            .map(_.getStartNodeId).toList).getOrElse(Nil))
+          unlinked = !Option(n.getInRelations).exists(_.asScala.exists(r => StringUtils.equals(r.getRelationType, SEQUENCE_RELATION)))
         )
       }
     }

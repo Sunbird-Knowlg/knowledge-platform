@@ -33,9 +33,12 @@ object TermCodeGenerator {
    * How names are compared: in the form a save stores them (markup stripped by the plain-text sanitizer),
    * trimmed, inner whitespace collapsed, case-insensitive (Locale.ROOT).
    */
-  def normName(name: String): String =
-    Option(HtmlSanitizer.sanitizeStrict(Option(name).getOrElse(""))).getOrElse("")
-      .replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
+  def normName(name: String): String = {
+    val text = Option(name).getOrElse("")
+    // Only markup or entities can change under the sanitizer; skip it for the usual plain name.
+    val stored = if (text.indexOf('<') < 0 && text.indexOf('&') < 0) text else Option(HtmlSanitizer.sanitizeStrict(text)).getOrElse("")
+    stored.replaceAll(WHITESPACE_RE, " ").trim.toLowerCase(Locale.ROOT)
+  }
 
   /** A lowercase [a-z0-9_] token: transliterated, every other run of characters collapsed to one `_`. */
   private def toToken(text: String): String =
