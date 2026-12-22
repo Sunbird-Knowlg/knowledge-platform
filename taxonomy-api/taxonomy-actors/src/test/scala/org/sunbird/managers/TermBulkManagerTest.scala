@@ -837,16 +837,40 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
       .map(t => (t.identifier, t.code)) shouldBe List(("fw1_competency_cm1", "cm2"))
   }
 
-  it should "leave out a term with no link from this framework's category instance" in {
+  it should "keep a term with no link from the category instance when its id is built from this framework" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
-    // A child term linked only from its parent term, never from a category instance of fw1.
+    // e.g. older data, or a child term linked only from its parent term.
     val unlinked = termNodeWithCategory("fw1_competency_cm5", "competency", "cm5", "CM5", "Live")
     unlinked.setInRelations(util.Arrays.asList(new Relation("fw1_competency_cm1", "hasSequenceMember", "fw1_competency_cm5")))
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(unlinked)))
 
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_cm5")
+  }
+
+  it should "leave out a term with neither a link from this framework's category instance nor an id built from it" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    // fw1_extra's term after its code was edited: the id still starts with "fw1_", the link is fw1_extra's.
+    val foreign = termNodeWithCategory("fw1_extra_competency_cm9", "competency", "cm7", "CM7", "Live", framework = "fw1_extra")
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(foreign)))
+
     Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds) shouldBe empty
+  }
+
+  it should "match the category instance link regardless of case or an .img suffix" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    val edited = termNodeWithCategory("fw1_competency_cm1", "competency", "cm2", "CM", "Live")
+    edited.setInRelations(util.Arrays.asList(new Relation("FW1_Competency.img", "hasSequenceMember", "fw1_competency_cm1")))
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(edited)))
+
+    Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)
+      .map(_.identifier) shouldBe List("fw1_competency_cm1")
   }
 
   it should "keep a term whose stored code has uppercase or spaces, as its id is the slug of that code" in {
@@ -854,6 +878,7 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     val graphDB = mock[GraphService]
     (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
     val typed = termNodeWithCategory("fw1_competency_patient-care", "competency", "Patient Care", "Patient Care", "Live")
+    typed.setInRelations(new util.ArrayList[Relation]()) // checks the id match on its own
     (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(util.Arrays.asList(typed)))
 
     Await.result(TermBulkManager.fetchActiveTerms("domain", "fw1", Set("competency")), 10.seconds)

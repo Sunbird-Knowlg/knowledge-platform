@@ -245,19 +245,26 @@ object TermBulkManager {
       filters.add(statusFilter)
       val mc = MetadataCriterion.create(filters)
       val criteria = new SearchCriteria { { addMetadata(mc); setCountQuery(false); setGraphId(graphId) } }
-      // A term belongs to the framework whose category instance holds it. Neither its id nor its code says so
-      // reliably: an id prefix of `fw1` also matches framework `fw1_extra`, and a term's code can be edited
-      // after its id was made from it. The category instance's hasSequenceMember link is set when the term
-      // is created, copied with the framework, and never changed.
+      // A term belongs to this framework if the framework's category instance links to it with
+      // hasSequenceMember, which every create path sets and editing the term's code doesn't change, or if
+      // its id is the one built from this framework, its category and its code, for terms that lack the link.
+      // An id prefix can't be used: framework `fw1` would also take framework `fw1_extra`'s terms.
       val categoryInstanceIds: Set[String] =
         categories.map(c => TaxonomyUtil.generateIdentifier(frameworkId, c).toLowerCase(Locale.ROOT))
+      def linkedFromCategoryInstance(n: Node): Boolean =
+        Option(n.getInRelations).exists(_.asScala.exists { r =>
+          StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
+            Option(r.getStartNodeId).exists(id => categoryInstanceIds.contains(id.replace(".img", "").toLowerCase(Locale.ROOT)))
+        })
+      def idBuiltFromCode(n: Node): Boolean = {
+        val md = n.getMetadata
+        scala.util.Try(TaxonomyUtil.generateIdentifier(
+          TaxonomyUtil.generateIdentifier(frameworkId, Option(md.get("category")).map(_.toString).getOrElse("")),
+          Option(md.get("code")).map(_.toString).getOrElse("")))
+          .toOption.exists(expected => StringUtils.equalsIgnoreCase(n.getIdentifier, expected))
+      }
       oec.graphService.getNodeByUniqueIds(graphId, criteria).map { nodes =>
-        nodes.asScala.filter { n =>
-          Option(n.getInRelations).exists(_.asScala.exists { r =>
-            StringUtils.equals(r.getRelationType, SEQUENCE_RELATION) &&
-              Option(r.getStartNodeId).exists(id => categoryInstanceIds.contains(id.replace(".img", "").toLowerCase(Locale.ROOT)))
-          })
-        }.toList
+        nodes.asScala.filter(n => linkedFromCategoryInstance(n) || idBuiltFromCode(n)).toList
       }
     }
   }
