@@ -67,6 +67,29 @@ class TermBulkManagerTest extends FlatSpec with Matchers with MockFactory {
     result.get("errCode") shouldBe "ERR_TERM_NOT_IN_FRAMEWORK"
   }
 
+  it should "remove every association when a row's associations list is empty" in {
+    implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
+    val graphDB = mock[GraphService]
+    (oec.graphService _).expects().returns(graphDB).anyNumberOfTimes()
+    stubEditableNcf(graphDB)
+    val term = termNode("ncf_board_cm1", "cm1")
+    term.setOutRelations(util.Arrays.asList(new Relation("ncf_board_cm1", "associatedTo", "ncf_board_cm2")))
+    (graphDB.getNodeByUniqueId(_: String, _: String, _: Boolean, _: Request)).expects(*, "ncf_board_cm1", *, *).returns(Future(term)).anyNumberOfTimes()
+    (graphDB.getNodeByUniqueIds(_: String, _: SearchCriteria)).expects(*, *).returns(Future(new util.ArrayList[Node]())).anyNumberOfTimes()
+    (graphDB.upsertNode(_: String, _: Node, _: Request)).expects(*, *, *).onCall((_: String, n: Node, _: Request) => Future(n)).anyNumberOfTimes()
+    var removed: List[(AnyRef, AnyRef, AnyRef)] = Nil
+    (graphDB.removeRelation(_: String, _: java.util.List[java.util.Map[String, AnyRef]])).expects(*, *).onCall((_: String, rels: java.util.List[java.util.Map[String, AnyRef]]) => {
+      removed = removed ++ rels.asScala.map(r => (r.get("startNodeId"), r.get("endNodeId"), r.get("relation")))
+      Future(new Response())
+    }).anyNumberOfTimes()
+
+    val rows = new util.ArrayList[util.Map[String, AnyRef]]()
+    rows.add(updateRow("ncf_board_cm1", "associations" -> new util.ArrayList[AnyRef]()))
+    val response = Await.result(TermBulkManager.bulkUpdateTerm(bulkUpdateRequest(rows)), 10.seconds)
+    response.getResponseCode shouldBe ResponseCode.OK
+    removed shouldBe List(("ncf_board_cm1", "ncf_board_cm2", "associatedTo"))
+  }
+
   it should "require a framework" in {
     implicit val oec: OntologyEngineContext = mock[OntologyEngineContext]
     val rows = new util.ArrayList[util.Map[String, AnyRef]]()

@@ -213,7 +213,13 @@ object TermBulkManager {
 
     // DataNode.update validates against the stored node's own schema, so declaring "Term" above does not
     // stop an identifier of another type (a Framework, a Content) from being written through this API.
-    val termOnly: Future[Unit] = oec.graphService.getNodeByUniqueId("domain", identifier, framework.isDefined, new Request())
+    // An empty associations list means "remove them all", but the graph update only works out which links
+    // to delete when the request names at least one link, so those are removed explicitly after the update.
+    val clearsAssociations = row.get("associations") match {
+      case l: util.List[_] => l.isEmpty
+      case _ => false
+    }
+    val termOnly: Future[Node] = oec.graphService.getNodeByUniqueId("domain", identifier, framework.isDefined || clearsAssociations, new Request())
       .recoverWith { case e: CompletionException => Future.failed(e.getCause) }
       .map { node =>
         if (!StringUtils.equalsIgnoreCase(Option(node.getObjectType).getOrElse("").replace("Image", ""), "Term"))
@@ -223,9 +229,19 @@ object TermBulkManager {
           if (!belongsToFramework(fw, node, Set(category)))
             throw new ClientException("ERR_TERM_NOT_IN_FRAMEWORK", s"Term '$identifier' does not belong to framework '$fw'")
         }
+        node
       }
 
-    termOnly.flatMap(_ => DataNode.update(rowRequest)).map { node =>
+    termOnly.flatMap(stored => DataNode.update(rowRequest).flatMap { updated =>
+      val existing = Option(stored.getOutRelations).map(_.asScala.toList).getOrElse(Nil)
+        .filter(r => clearsAssociations && StringUtils.equals(r.getRelationType, ASSOCIATION_RELATION))
+      if (existing.isEmpty) Future(updated)
+      else oec.graphService.removeRelation("domain", existing.map { r =>
+        val m = new util.HashMap[String, AnyRef]()
+        m.put("startNodeId", r.getStartNodeId); m.put("endNodeId", r.getEndNodeId); m.put("relation", r.getRelationType)
+        m: util.Map[String, AnyRef]
+      }.asJava).map(_ => updated)
+    }).map { node =>
       val row = new util.HashMap[String, AnyRef]()
       row.put("index", index.asInstanceOf[Integer])
       row.put("identifier", node.getIdentifier)
